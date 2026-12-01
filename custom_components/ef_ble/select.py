@@ -1,88 +1,77 @@
+import dataclasses
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from typing import Any, Self
 
-from homeassistant.components.select import (
-    SelectEntity,
-    SelectEntityDescription,
-)
+from homeassistant.components.select import SelectEntity, SelectEntityDescription
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from custom_components.ef_ble.eflib import DeviceBase
-from custom_components.ef_ble.eflib.devices import alternator_charger, smart_generator
-
 from . import DeviceConfigEntry
-from .eflib.devices import river3, river3_plus, stream_ac
+from .deprecated.selects import SELECT_TYPES
+from .description_builder import EntityDescriptionBuilder
+from .eflib import DeviceBase, controls, get_controls
+from .eflib.entity import DynamicValue
 from .entity import EcoflowEntity
 
 
-@dataclass(kw_only=True, frozen=True)
+@dataclasses.dataclass(kw_only=True, frozen=True)
 class EcoflowSelectEntityDescription[T: DeviceBase](SelectEntityDescription):
     set_state: Callable[[T, str], Awaitable] | None = None
-
     availability_prop: str | None = None
+    conditional_options: tuple[tuple[DynamicValue, list[str]], ...] = ()
 
 
-SELECT_TYPES: list[EcoflowSelectEntityDescription] = [
-    # River 3 Plus
-    EcoflowSelectEntityDescription[river3_plus.Device](
-        key="led_mode",
-        options=river3_plus.LedMode.options(include_unknown=False),
-        set_state=(
-            lambda device, value: device.set_led_mode(
-                river3_plus.LedMode[value.upper()]
-            )
-        ),
-    ),
-    EcoflowSelectEntityDescription[river3.Device](
-        key="dc_charging_type",
-        name="DC Charging Type",
-        options=river3.DcChargingType.options(include_unknown=False),
-        set_state=(
-            lambda device, value: device.set_dc_charging_type(
-                river3.DcChargingType[value.upper()]
-            )
-        ),
-    ),
-    EcoflowSelectEntityDescription[smart_generator.Device](
-        key="performance_mode",
-        options=smart_generator.PerformanceMode.options(include_unknown=False),
-        set_state=(
-            lambda device, value: device.set_performance_mode(
-                smart_generator.PerformanceMode[value.upper()]
-            )
-        ),
-    ),
-    EcoflowSelectEntityDescription[smart_generator.Device](
-        key="liquefied_gas_unit",
-        options=smart_generator.LiquefiedGasUnit.options(include_unknown=False),
-        availability_prop="lpg_level_monitoring",
-        set_state=(
-            lambda device, value: device.set_liquefied_gas_unit(
-                smart_generator.LiquefiedGasUnit[value.upper()]
-            )
-        ),
-    ),
-    EcoflowSelectEntityDescription[alternator_charger.Device](
-        key="charger_mode",
-        options=alternator_charger.ChargerMode.options(include_unknown=False),
-        set_state=(
-            lambda device, value: device.set_charger_mode(
-                alternator_charger.ChargerMode[value.upper()]
-            )
-        ),
-    ),
-    EcoflowSelectEntityDescription[stream_ac.Device](
-        key="energy_strategy",
-        name="Energy Strategy",
-        options=stream_ac.EnergyStrategy.options(include_unknown=False),
-        set_state=(
-            lambda device, value: device.set_energy_strategy(
-                stream_ac.EnergyStrategy[value.upper()]
-            )
-        ),
-    ),
-]
+class SelectSensorBuilder(EntityDescriptionBuilder):
+    def __init__(self):
+        self._options = None
+        self._async_set_native_value = None
+        self._availability_prop = None
+        self._conditional_options = ()
+
+    def options(self, options: list[str]):
+        self._options = options
+        return self
+
+    def conditional_options(
+        self, conditional: list[tuple[DynamicValue, list[str]]]
+    ) -> Self:
+        self._conditional_options = tuple(conditional)
+        return self
+
+    def async_set_native_value(
+        self, func: Callable[[DeviceBase, Any], Awaitable[None]]
+    ):
+        self._async_set_native_value = func
+        return self
+
+    def set_state(self, func: Callable[[DeviceBase, Any], Awaitable[None]]):
+        self._async_set_native_value = func
+        return self
+
+    def build(self):
+        if self._field is None:
+            raise ValueError("Cannot build select entity without field")
+        return EcoflowSelectEntityDescription(
+            key=self._entity_key,
+            name=self._entity_name,
+            options=self._options,
+            set_state=self._async_set_native_value,
+            translation_key=self._entity_translation_key,
+            entity_registry_enabled_default=self._entity_registry_enabled_default,
+            availability_prop=self._availability_prop,
+            conditional_options=self._conditional_options,
+            icon=self._icon,
+        )
+
+
+@dataclasses.dataclass
+class _Builder[E: controls.select]:
+    builder: Callable[[E, SelectSensorBuilder], SelectSensorBuilder]
+
+
+_BUILDERS = {
+    controls.select: _Builder[controls.select](lambda select, builder: builder),
+}
 
 
 async def async_setup_entry(
@@ -90,17 +79,30 @@ async def async_setup_entry(
     config_entry: DeviceConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Add binary sensors for passed config_entry in HA."""
+    """Add select entities for passed config_entry in HA."""
     device = config_entry.runtime_data
 
-    new_sensors = [
-        EcoflowSelect(device, description)
-        for description in SELECT_TYPES
-        if hasattr(device, description.key)
+    # New controls system (devices migrated to @controls decorators)
+    descriptions = [
+        (
+            _BUILDERS[select.__class__]
+            .builder(select, SelectSensorBuilder.from_entity(select))
+            .set_state(select.set_value_func)
+            .availability_prop(select.availability_prop)
+            .conditional_options(select.conditional_options)
+            .options(select.options_str)
+            .build()
+        )
+        for select in get_controls(device, control_type=controls.select)
     ]
 
-    if new_sensors:
-        async_add_entities(new_sensors)
+    if not descriptions:
+        # Deprecated: old hardcoded list (for devices not yet migrated)
+        descriptions = [desc for desc in SELECT_TYPES if hasattr(device, desc.key)]
+
+    entities = [EcoflowSelect(device, desc) for desc in descriptions]
+    if entities:
+        async_add_entities(entities)
 
 
 class EcoflowSelect(EcoflowEntity, SelectEntity):
@@ -111,12 +113,19 @@ class EcoflowSelect(EcoflowEntity, SelectEntity):
     ):
         super().__init__(device)
 
-        self._attr_unique_id = f"{self._device.name}_{description.key}"
+        self._attr_unique_id = f"ef_{self._device.serial_number}_{description.key}"
         self.entity_description = description
         self._prop_name = self.entity_description.key
         self._set_state = description.set_state
-        self._attr_current_option = None
+        self._attr_current_option = getattr(device, self._prop_name, None)
         self._availability_prop = description.availability_prop
+        self._offered_options = list(description.options or [])
+        # The deprecated descriptions this platform falls back to are a separate class
+        # that carries no conditions
+        self._conditional_options: tuple[tuple[DynamicValue, list[str]], ...] = getattr(
+            description, "conditional_options", ()
+        )
+        self._attr_options = self._options_now()
 
         if self.entity_description.translation_key is None:
             self._attr_translation_key = self.entity_description.key
@@ -125,9 +134,9 @@ class EcoflowSelect(EcoflowEntity, SelectEntity):
             entity_attr="_attr_current_option",
             prop_name=self._prop_name,
             get_state=(
-                lambda value: value.name.lower()
-                if value is not None
-                else self.SkipWrite
+                lambda value: (
+                    value.name.lower() if value is not None else self.SkipWrite
+                )
             ),
         )
         self._register_update_callback(
@@ -135,6 +144,22 @@ class EcoflowSelect(EcoflowEntity, SelectEntity):
             prop_name=self._availability_prop,
             get_state=lambda state: state if state is not None else self.SkipWrite,
         )
+        for condition, _ in self._conditional_options:
+            self._register_update_callback(
+                entity_attr="_attr_options",
+                prop_name=condition.prop_name,
+                get_state=lambda _: self._options_now(),
+            )
+
+    def _options_now(self) -> list[str]:
+        withheld = {
+            option
+            for condition, options in self._conditional_options
+            if condition.resolve(self._device)
+            for option in options
+        }
+        withheld.discard(self._attr_current_option)
+        return [option for option in self._offered_options if option not in withheld]
 
     @property
     def available(self):
@@ -144,25 +169,6 @@ class EcoflowSelect(EcoflowEntity, SelectEntity):
 
         return self._attr_available
 
-    async def async_added_to_hass(self):
-        """Run when this Entity has been added to HA."""
-        await super().async_added_to_hass()
-
-        if self._availability_prop is not None:
-            self._device.register_state_update_callback(
-                self.availability_updated,
-                self._availability_prop,
-            )
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Entity being removed from hass."""
-        await super().async_will_remove_from_hass()
-        if self._availability_prop is not None:
-            self._device.remove_state_update_calback(
-                self.availability_updated,
-                self._availability_prop,
-            )
-
     @callback
     def availability_updated(self, state: bool):
         self._attr_available = state
@@ -171,9 +177,9 @@ class EcoflowSelect(EcoflowEntity, SelectEntity):
             entity_attr="_attr_current_option",
             prop_name=self._prop_name,
             get_state=(
-                lambda value: value.name.lower()
-                if value is not None
-                else self.SkipWrite
+                lambda value: (
+                    value.name.lower() if value is not None else self.SkipWrite
+                )
             ),
         )
 

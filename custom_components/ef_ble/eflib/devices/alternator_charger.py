@@ -10,6 +10,7 @@ from ..packet import Packet
 from ..pb import dc009_apl_comm_pb2
 from ..props import Field, ProtobufProps, pb_field, proto_attr_mapper
 from ..props.enums import IntFieldValue
+from ..props.transforms import pdiv, pround
 
 pb = proto_attr_mapper(dc009_apl_comm_pb2.DisplayPropertyUpload)
 
@@ -55,10 +56,8 @@ class Device(DeviceBase, ProtobufProps):
     battery_temperature = pb_field(pb.cms_batt_temp)
     dc_power = pb_field(pb.pow_get_dc_bidi)
 
-    car_battery_voltage = pb_field(pb.sp_charger_car_batt_vol, lambda x: round(x, 2))
-    start_voltage = pb_field(
-        pb.sp_charger_car_batt_vol_setting, lambda x: round(x / 10, 1)
-    )
+    car_battery_voltage = pb_field(pb.sp_charger_car_batt_vol, pround(2))
+    start_voltage = pb_field(pb.sp_charger_car_batt_vol_setting, pdiv(10, 1))
     start_voltage_min = Field[int]()
     start_voltage_max = Field[int]()
 
@@ -73,6 +72,8 @@ class Device(DeviceBase, ProtobufProps):
 
     reverse_charging_current_max = pb_field(pb.sp_charger_car_batt_chg_amp_max)
     charging_current_max = pb_field(pb.sp_charger_dev_batt_chg_amp_max)
+
+    emergency_reverse_charging = pb_field(pb.sp_charger_car_batt_urgent_chg_switch)
 
     def __init__(
         self, ble_dev: BLEDevice, adv_data: AdvertisementData, sn: str
@@ -97,21 +98,21 @@ class Device(DeviceBase, ProtobufProps):
 
         return f"Alternator Charger {model}".strip()
 
-    async def packet_parse(self, data: bytes) -> Packet:
-        return Packet.fromBytes(data, is_xor=True)
+    async def packet_parse(self, data: bytes):
+        return Packet.from_bytes(data, xor_payload=True)
 
     async def data_parse(self, packet: Packet):
         processed = False
 
-        if packet.src == 0x14 and packet.cmdSet == 0xFE and packet.cmdId == 0x15:
+        if packet.src == 0x14 and packet.cmd_set == 0xFE and packet.cmd_id == 0x15:
             self.update_from_bytes(
                 dc009_apl_comm_pb2.DisplayPropertyUpload, packet.payload
             )
             processed = True
         elif (
             packet.src == 0x35
-            and packet.cmdSet == 0x01
-            and packet.cmdId == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
+            and packet.cmd_set == 0x01
+            and packet.cmd_id == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
         ):
             if len(packet.payload) == 0:
                 self._time_commands.async_send_all()
@@ -126,7 +127,7 @@ class Device(DeviceBase, ProtobufProps):
     async def _send_config_packet(self, message: dc009_apl_comm_pb2.ConfigWrite):
         payload = message.SerializeToString()
         packet = Packet(0x20, 0x14, 0xFE, 0x11, payload, 0x01, 0x01, 0x13)
-        await self._conn.sendPacket(packet)
+        await self.send_packet(packet, raise_on_failure=True)
 
     async def enable_charger_open(self, enable: bool):
         await self._send_config_packet(
@@ -181,3 +182,10 @@ class Device(DeviceBase, ProtobufProps):
             dc009_apl_comm_pb2.ConfigWrite(cfg_sp_charger_dev_batt_chg_amp_limit=value)
         )
         return True
+
+    async def enable_emergency_reverse_charging(self, enabled: bool):
+        await self._send_config_packet(
+            dc009_apl_comm_pb2.ConfigWrite(
+                cfg_sp_charger_car_batt_urgent_chg_switch=enabled
+            )
+        )

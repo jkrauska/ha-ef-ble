@@ -1,6 +1,5 @@
-from bleak.backends.device import BLEDevice
-from bleak.backends.scanner import AdvertisementData
-
+from ..device_options import UNLOCK_AC_CHARGING_MINIMUM, option_field
+from ..props import computed_field
 from . import delta3
 
 
@@ -9,8 +8,10 @@ class Device(delta3.Device):
 
     SN_PREFIX = (b"D3N1",)
 
-    def __init__(
-        self, ble_dev: BLEDevice, adv_data: AdvertisementData, sn: str
-    ) -> None:
-        super().__init__(ble_dev, adv_data, sn)
-        self.max_ac_charging_power = 1800
+    ac_charging_speed_min = option_field(
+        UNLOCK_AC_CHARGING_MINIMUM, enabled=1, disabled=200
+    )
+
+    @computed_field
+    def ac_charging_power_max(self) -> int:
+        return 1800

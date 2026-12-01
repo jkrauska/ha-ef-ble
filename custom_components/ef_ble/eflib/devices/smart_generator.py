@@ -122,19 +122,20 @@ class Device(DeviceBase, ProtobufProps):
     def check(cls, sn):
         return sn.startswith(cls.SN_PREFIX)
 
-    async def packet_parse(self, data: bytes) -> Packet:
-        return Packet.fromBytes(data, is_xor=True)
+    async def packet_parse(self, data: bytes):
+        return Packet.from_bytes(data, xor_payload=True)
 
     async def data_parse(self, packet: Packet):
         processed = False
+        self.reset_updated()
 
-        if packet.src == 0x08 and packet.cmdSet == 0xFE and packet.cmdId == 0x15:
+        if packet.src == 0x08 and packet.cmd_set == 0xFE and packet.cmd_id == 0x15:
             self.update_from_bytes(ge305_sys_pb2.DisplayPropertyUpload, packet.payload)
             processed = True
         elif (
             packet.src == 0x35
-            and packet.cmdSet == 0x01
-            and packet.cmdId == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
+            and packet.cmd_set == 0x01
+            and packet.cmd_id == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
         ):
             if len(packet.payload) == 0:
                 self._time_commands.async_send_all()
@@ -149,7 +150,7 @@ class Device(DeviceBase, ProtobufProps):
     async def _send_config_packet(self, message: ge305_sys_pb2.ConfigWrite):
         payload = message.SerializeToString()
         packet = Packet(0x20, 0x08, 0xFE, 0x11, payload, 0x01, 0x01, 0x13)
-        await self._conn.sendPacket(packet)
+        await self.send_packet(packet, raise_on_failure=True)
 
     async def enable_ac_port(self, enabled: bool):
         await self._send_config_packet(

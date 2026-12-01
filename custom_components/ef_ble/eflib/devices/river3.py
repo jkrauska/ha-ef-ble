@@ -2,17 +2,25 @@ from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
 from ..commands import TimeCommands
+from ..device_options import (
+    UNLOCK_AC_CHARGING_MINIMUM,
+    UNLOCK_DC_CHARGING_MINIMUM,
+    option_field,
+)
 from ..devicebase import DeviceBase
+from ..entity import controls
+from ..entity.base import dynamic
 from ..packet import Packet
 from ..pb import pr705_pb2
 from ..props import (
-    Field,
     ProtobufProps,
+    computed_field,
     pb_field,
     proto_attr_mapper,
     repeated_pb_field_type,
 )
 from ..props.enums import IntFieldValue
+from ..props.transforms import flow_is_on, out_power, pround
 
 pb = proto_attr_mapper(pr705_pb2.DisplayPropertyUpload)
 
@@ -38,50 +46,41 @@ class _StatField(
         return item.statistics_content if item.statistics_object == self.stat else None
 
 
-def _out_power(x) -> float:
-    return -round(x, 2) if x != 0 else 0
-
-
-def _flow_is_on(x) -> bool:
-    # this is the same check as in app, no idea what values other than 0 (off) or 2 (on)
-    # actually represent
-    return (int(x) & 0b11) in [0b10, 0b11]
-
-
 class Device(DeviceBase, ProtobufProps):
     """River 3"""
 
     SN_PREFIX = (b"R651", b"R653", b"R654", b"R655")
+
     NAME_PREFIX = "EF-R3"
 
     battery_level = pb_field(pb.cms_batt_soc)
 
-    ac_input_power = pb_field(pb.pow_get_ac_in)
+    ac_input_power = pb_field(pb.pow_get_ac_in, pround(2))
     ac_input_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_AC_IN_ENERGY)
 
-    ac_output_power = pb_field(pb.pow_get_ac_out, _out_power)
+    ac_output_power = pb_field(pb.pow_get_ac_out, out_power)
     ac_output_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_AC_OUT_ENERGY)
 
     input_power = pb_field(pb.pow_in_sum_w)
-    input_energy = Field[int]()
-
     output_power = pb_field(pb.pow_out_sum_w)
-    output_energy = Field[int]()
 
     dc_input_power = pb_field(pb.pow_get_pv)
     dc_input_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_PV_IN_ENERGY)
 
-    dc12v_output_power = pb_field(pb.pow_get_12v)
+    dc12v_output_power = pb_field(pb.pow_get_12v, out_power)
     dc12v_output_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_DC12V_OUT_ENERGY)
 
-    usbc_output_power = pb_field(pb.pow_get_typec1, _out_power)
+    usbc_output_power = pb_field(pb.pow_get_typec1, out_power)
     usbc_output_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_TYPEC_OUT_ENERGY)
 
-    usba_output_power = pb_field(pb.pow_get_qcusb1, _out_power)
+    usba_output_power = pb_field(pb.pow_get_qcusb1, out_power)
     usba_output_energy = _StatField(pr705_pb2.STATISTICS_OBJECT_USBA_OUT_ENERGY)
 
     ac_charging_speed = pb_field(pb.plug_in_info_ac_in_chg_pow_max)
-    max_ac_charging_power = pb_field(pb.plug_in_info_ac_in_chg_hal_pow_max)
+    ac_charging_power_max = pb_field(pb.plug_in_info_ac_in_chg_hal_pow_max)
+    ac_charging_speed_min = option_field(
+        UNLOCK_AC_CHARGING_MINIMUM, enabled=1, disabled=50
+    )
 
     plugged_in_ac = pb_field(pb.plug_in_info_ac_charger_flag)
     energy_backup = pb_field(pb.energy_backup_en)
@@ -94,19 +93,58 @@ class Device(DeviceBase, ProtobufProps):
 
     cell_temperature = pb_field(pb.bms_max_cell_temp)
 
-    dc_12v_port = pb_field(pb.flow_info_12v, _flow_is_on)
-    ac_ports = pb_field(pb.flow_info_ac_out, _flow_is_on)
+    dc_12v_port = pb_field(pb.flow_info_12v, flow_is_on)
+    ac_ports = pb_field(pb.flow_info_ac_out, flow_is_on)
 
     dc_charging_type = pb_field(pb.pv_chg_type, DcChargingType.from_value)
     dc_charging_max_amps = pb_field(pb.plug_in_info_pv_dc_amp_max)
-    dc_charging_current_max = Field[int]()
+    dc_charging_amps_min = option_field(
+        UNLOCK_DC_CHARGING_MINIMUM, enabled=0, disabled=4
+    )
+
+    remaining_time_charging = pb_field(pb.cms_chg_rem_time)
+    remaining_time_discharging = pb_field(pb.cms_dsg_rem_time)
+
+    error_code = pb_field(pb.errcode)
+    _pcs_fan_level = pb_field(pb.pcs_fan_level)
+
+    @computed_field
+    def error_occurred(self) -> bool:
+        return bool(self.error_code)
+
+    @computed_field
+    def fan_running(self) -> bool | None:
+        if self._pcs_fan_level is None:
+            return None
+        return self._pcs_fan_level > 0
+
+    @computed_field
+    def input_energy(self) -> int | None:
+        if self.ac_input_energy is not None and self.dc_input_energy is not None:
+            return self.ac_input_energy + self.dc_input_energy
+        return None
+
+    @computed_field
+    def output_energy(self) -> int | None:
+        if (
+            self.ac_output_energy is not None
+            and self.usba_output_energy is not None
+            and self.usbc_output_energy is not None
+            and self.dc12v_output_energy is not None
+        ):
+            return (
+                self.ac_output_energy
+                + self.usba_output_energy
+                + self.usbc_output_energy
+                + self.dc12v_output_energy
+            )
+        return None
 
     def __init__(
         self, ble_dev: BLEDevice, adv_data: AdvertisementData, sn: str
     ) -> None:
         super().__init__(ble_dev, adv_data, sn)
         self._time_commands = TimeCommands(self)
-        self.dc_charging_current_max = 8
 
     @classmethod
     def check(cls, sn):
@@ -126,20 +164,20 @@ class Device(DeviceBase, ProtobufProps):
                 model = "UPS (245Wh)"
         return f"River 3 {model}".strip()
 
-    async def packet_parse(self, data: bytes) -> Packet:
-        return Packet.fromBytes(data, is_xor=True)
+    async def packet_parse(self, data: bytes):
+        return Packet.from_bytes(data, xor_payload=True)
 
     async def data_parse(self, packet: Packet):
         processed = False
         self.reset_updated()
 
-        if packet.src == 0x02 and packet.cmdSet == 0xFE and packet.cmdId == 0x15:
+        if packet.src == 0x02 and packet.cmd_set == 0xFE and packet.cmd_id == 0x15:
             self.update_from_bytes(pr705_pb2.DisplayPropertyUpload, packet.payload)
             processed = True
         elif (
             packet.src == 0x35
-            and packet.cmdSet == 0x01
-            and packet.cmdId == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
+            and packet.cmd_set == 0x01
+            and packet.cmd_id == Packet.NET_BLE_COMMAND_CMD_SET_RET_TIME
         ):
             # Device requested for time and timezone offset, so responding with that
             # otherwise it will not be able to send us predictions and config data
@@ -147,68 +185,71 @@ class Device(DeviceBase, ProtobufProps):
                 self._time_commands.async_send_all()
             processed = True
 
-        if self.ac_input_energy is not None and self.dc_input_energy is not None:
-            self.input_energy = self.ac_input_energy + self.dc_input_energy
-
-        if (
-            self.ac_output_energy is not None
-            and self.usba_output_energy is not None
-            and self.usbc_output_energy is not None
-            and self.dc12v_output_energy is not None
-        ):
-            self.output_energy = (
-                self.ac_output_energy
-                + self.usba_output_energy
-                + self.usbc_output_energy
-                + self.dc12v_output_energy
-            )
-
-        for field_name in self.updated_fields:
-            self.update_callback(field_name)
-            self.update_state(field_name, getattr(self, field_name))
+        self._notify_updated()
 
         return processed
 
     async def _send_config_packet(self, message):
         payload = message.SerializeToString()
         packet = Packet(0x20, 0x02, 0xFE, 0x11, payload, 0x01, 0x01, 0x13)
-        await self._conn.sendPacket(packet)
+        await self.send_packet(packet, raise_on_failure=True)
 
-    async def set_energy_backup_battery_level(self, value: int):
+    @controls.button(enabled=False)
+    async def power_off(self) -> None:
+        await self._send_config_packet(pr705_pb2.ConfigWrite(cfg_power_off=True))
+
+    @controls.battery(
+        energy_backup_battery_level,
+        min=dynamic(battery_charge_limit_min),
+        max=dynamic(battery_charge_limit_max),
+        availability=dynamic(energy_backup),
+    )
+    async def set_energy_backup_battery_level(self, value: float):
         config = pr705_pb2.ConfigWrite()
         config.cfg_energy_backup.energy_backup_en = True
-        config.cfg_energy_backup.energy_backup_start_soc = value
+        config.cfg_energy_backup.energy_backup_start_soc = int(value)
         await self._send_config_packet(config)
         return True
 
+    @controls.switch(energy_backup)
     async def enable_energy_backup(self, enabled: bool):
         config = pr705_pb2.ConfigWrite()
         config.cfg_energy_backup.energy_backup_en = enabled
-        if enabled and self.energy_backup_battery_level is not None:
-            config.cfg_energy_backup.energy_backup_start_soc = (
-                self.energy_backup_battery_level
-            )
+        soc = int(self.battery_level or 50)
+        config.cfg_energy_backup.energy_backup_start_soc = max(min(soc + 1, 100), 0)
         await self._send_config_packet(config)
 
+    @controls.switch(dc_12v_port)
     async def enable_dc_12v_port(self, enabled: bool):
         await self._send_config_packet(
             pr705_pb2.ConfigWrite(cfg_dc_12v_out_open=enabled)
         )
 
+    @controls.switch(ac_ports, enabled=False)
     async def enable_ac_ports(self, enabled: bool):
         await self._send_config_packet(pr705_pb2.ConfigWrite(cfg_ac_out_open=enabled))
 
-    async def set_battery_charge_limit_min(self, limit: int):
+    @controls.battery(
+        battery_charge_limit_min,
+        max=dynamic(battery_charge_limit_max),
+    )
+    async def set_battery_charge_limit_min(self, limit: float):
         if (
             self.battery_charge_limit_max is not None
             and limit > self.battery_charge_limit_max
         ):
             return False
 
-        await self._send_config_packet(pr705_pb2.ConfigWrite(cfg_min_dsg_soc=limit))
+        await self._send_config_packet(
+            pr705_pb2.ConfigWrite(cfg_min_dsg_soc=int(limit))
+        )
         return True
 
-    async def set_battery_charge_limit_max(self, limit: int):
+    @controls.battery(
+        battery_charge_limit_max,
+        min=dynamic(battery_charge_limit_min),
+    )
+    async def set_battery_charge_limit_max(self, limit: float):
         if (
             self.battery_charge_limit_min is not None
             and limit < self.battery_charge_limit_min
@@ -216,37 +257,37 @@ class Device(DeviceBase, ProtobufProps):
             return False
 
         await self._send_config_packet(
-            message=pr705_pb2.ConfigWrite(cfg_max_chg_soc=limit)
+            message=pr705_pb2.ConfigWrite(cfg_max_chg_soc=int(limit))
         )
         return True
 
-    async def set_ac_charging_speed(self, value: int):
+    @controls.power(
+        ac_charging_speed,
+        min=dynamic(ac_charging_speed_min),
+        max=dynamic(ac_charging_power_max),
+    )
+    async def set_ac_charging_speed(self, value: float):
         if (
-            self.max_ac_charging_power is None
-            or value > self.max_ac_charging_power
+            self.ac_charging_power_max is None
+            or value > self.ac_charging_power_max
             or value < 0
         ):
             return False
 
         await self._send_config_packet(
-            pr705_pb2.ConfigWrite(cfg_plug_in_info_ac_in_chg_pow_max=value)
+            pr705_pb2.ConfigWrite(cfg_plug_in_info_ac_in_chg_pow_max=int(value))
         )
         return True
 
+    @controls.select(dc_charging_type, options=DcChargingType)
     async def set_dc_charging_type(self, state: DcChargingType):
         await self._send_config_packet(
             pr705_pb2.ConfigWrite(cfg_pv_chg_type=state.value)
         )
 
-    async def set_dc_charging_amps_max(self, value: int):
-        if (
-            self.dc_charging_current_max is None
-            or value < 0
-            or value > self.dc_charging_current_max
-        ):
-            return False
-
+    @controls.current(dc_charging_max_amps, min=dynamic(dc_charging_amps_min), max=8)
+    async def set_dc_charging_amps_max(self, value: float):
         await self._send_config_packet(
-            pr705_pb2.ConfigWrite(cfg_plug_in_info_pv_dc_amp_max=value)
+            pr705_pb2.ConfigWrite(cfg_plug_in_info_pv_dc_amp_max=int(value))
         )
         return True

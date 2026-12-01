@@ -1,120 +1,105 @@
-from ..devicebase import DeviceBase
+from ..entity import controls
+from ..entity.base import dynamic
 from ..model import (
-    AllKitDetailData,
-    DirectBmsMDeltaHeartbeatPack,
-    DirectEmsDeltaHeartbeatPack,
-    DirectMpptHeartbeatPack,
     Mr330MpptHeart,
-    Mr330PdHeart,
+    Mr330PdHeartDelta2,
 )
 from ..packet import Packet
+from ..props import computed_field
 from ..props.raw_data_field import dataclass_attr_mapper, raw_field
-from ..props.raw_data_props import RawDataProps
+from ._delta2_base import Delta2Base
 
-pb_pd = dataclass_attr_mapper(Mr330PdHeart)
-pb_mppt = dataclass_attr_mapper(DirectMpptHeartbeatPack)
-pb_ems = dataclass_attr_mapper(DirectEmsDeltaHeartbeatPack)
-pb_bms = dataclass_attr_mapper(DirectBmsMDeltaHeartbeatPack)
+pb_pd = dataclass_attr_mapper(Mr330PdHeartDelta2)
+pb_mppt = dataclass_attr_mapper(Mr330MpptHeart)
 
 
-class Device(DeviceBase, RawDataProps):
+class Device(Delta2Base):
     """Delta 2"""
 
     SN_PREFIX = (b"R331", b"R335")
     NAME_PREFIX = "EF-R33"
 
-    @property
-    def packet_version(self):
-        return 2
-
-    ac_output_power = raw_field(pb_pd.ac_dsg_power)
     ac_input_power = raw_field(pb_pd.ac_input_watts)
-    plugged_in_ac = raw_field(pb_pd.ac_charge_flag, lambda x: x == 1)
-
-    battery_level = raw_field(pb_bms.f32_show_soc, lambda x: round(x, 2))
-    input_power = raw_field(pb_pd.watts_in_sum)
-    output_power = raw_field(pb_pd.watts_out_sum)
-
-    usbc_output_power = raw_field(pb_pd.typec1_watts)
-    usba_output_power = raw_field(pb_pd.usb1_watt)
-
-    usb_ports = raw_field(pb_pd.dc_out_state, lambda x: x == 1)
-
-    battery_charge_limit_min = raw_field(pb_ems.min_dsg_soc)
-    battery_charge_limit_max = raw_field(pb_ems.max_charge_soc)
-
-    cell_temperature = raw_field(pb_pd.car_temp)
-
-    dc_12v_port = raw_field(pb_mppt.car_state, lambda x: x == 1)
+    energy_backup = raw_field(pb_pd.watthis_config, lambda x: x == 1)
+    energy_backup_battery_level = raw_field(pb_pd.bp_power_soc)
     dc_output_power = raw_field(pb_pd.dc_pv_output_watts)
-    dc12v_output_voltage = raw_field(pb_mppt.car_out_vol, lambda x: round(x / 1000, 2))
-    dc12v_output_current = raw_field(pb_mppt.car_out_amp, lambda x: round(x / 1000, 2))
+    ac_charging_speed = raw_field(pb_mppt.cfg_chg_watts)
+    ac_charging = raw_field(pb_mppt.chg_pause_flag, lambda x: x == 0)
 
-    @classmethod
-    def check(cls, sn):
-        return sn[:4] in cls.SN_PREFIX
+    disable_grid_bypass = raw_field(pb_pd.reverser, lambda x: ((x >> 8) & 0xFF) == 1)
+
+    xt60_input_power = raw_field(pb_pd.dc_pv_input_watts)
+
+    async def packet_parse(self, data: bytes):
+        return Packet.from_bytes(data, xor_payload=True)
 
     @property
-    def device(self):
-        model = "2"
-        match self._sn[:4]:
-            case "D361":
-                model = "3 1500"
+    def pd_heart_type(self):
+        return Mr330PdHeartDelta2
 
-        return f"Delta {model}"
+    @property
+    def mppt_heart_type(self):
+        return Mr330MpptHeart
 
-    async def packet_parse(self, data: bytes) -> Packet:
-        return Packet.fromBytes(data, is_xor=True)
+    @computed_field
+    def ac_charging_power_max(self) -> int:
+        if self.battery_1_enabled or self.battery_2_enabled:
+            return 1500
+        return 1200
 
-    async def data_parse(self, packet: Packet) -> bool:
-        """Process the incoming notifications from the device"""
+    def __init__(self, ble_dev, adv_data, sn: str) -> None:
+        super().__init__(ble_dev, adv_data, sn)
+        self._product_type: int | None = None
 
-        processed = False
-        self.reset_updated()
+    @controls.switch(energy_backup)
+    async def enable_energy_backup(self, enabled: bool):
+        backup_level = self.energy_backup_battery_level or 50
+        await self._send_backup_packet(backup_level, enabled=enabled)
 
-        match packet.src, packet.cmdSet, packet.cmdId:
-            case 0x02, 0x20, 0x02:
-                self.update_from_bytes(Mr330PdHeart, packet.payload)
-                processed = True
-            case 0x03, 0x03, 0x0E:
-                self.update_from_bytes(AllKitDetailData, packet.payload)
-                processed = True
-            case 0x03, 0x20, 0x02:
-                self.update_from_bytes(DirectEmsDeltaHeartbeatPack, packet.payload)
-                processed = True
-            case 0x03, 0x20, 0x32:
-                self.update_from_bytes(DirectBmsMDeltaHeartbeatPack, packet.payload)
-                processed = True
-            # case 0x04, _, 0x02:
-            #     self.update_from_bytes(DirectInvDeltaHeartbeatPack, packet.payload)
-            #     processed = True
-            case 0x05, 0x20, 0x02:
-                self.update_from_bytes(Mr330MpptHeart, packet.payload)
-                processed = True
+    @controls.battery(
+        energy_backup_battery_level,
+        min=dynamic(Delta2Base.battery_charge_limit_min),
+        max=dynamic(Delta2Base.battery_charge_limit_max),
+        availability=energy_backup,
+    )
+    async def set_energy_backup_battery_level(self, value: float):
+        await self._send_backup_packet(int(value), enabled=True)
+        return True
 
-        for field_name in self.updated_fields:
-            self.update_callback(field_name)
-            self.update_state(field_name, getattr(self, field_name))
+    async def _send_backup_packet(self, value: int, enabled: bool):
+        if (
+            self.battery_charge_limit_min is None
+            or self.battery_charge_limit_max is None
+        ):
+            return
+        value = max(
+            self.battery_charge_limit_min,
+            min(value, self.battery_charge_limit_max),
+        )
+        payload = bytes([0x01 if enabled else 0, value, 0x00, 0x00])
+        packet = Packet(0x21, 0x02, 0x20, 0x5E, payload, version=0x02)
+        await self.send_packet(packet, raise_on_failure=True)
 
-        return processed
+    @controls.power(
+        ac_charging_speed,
+        min=dynamic(Delta2Base.ac_charging_speed_min),
+        max=dynamic(ac_charging_power_max),
+    )
+    async def set_ac_charging_speed(self, value: float):
+        payload = int(value).to_bytes(2, "little") + bytes([0xFF])
+        packet = Packet(0x21, self.ac_commands_dst, 0x20, 0x45, payload, version=0x02)
+        await self.send_packet(packet, raise_on_failure=True)
+        return True
 
-    async def set_battery_charge_limit_max(self, limit: int):
-        packet = Packet(0x21, 0x03, 0x20, 0x31, limit.to_bytes(), version=0x02)
-        await self._conn.sendPacket(packet)
+    @controls.switch(ac_charging)
+    async def enable_ac_charging(self, enabled: bool):
+        payload = bytes([0xFF, 0xFF, 0 if enabled else 1])
+        packet = Packet(0x21, self.ac_commands_dst, 0x20, 0x45, payload, version=0x02)
+        await self.send_packet(packet, raise_on_failure=True)
 
-    async def set_battery_charge_limit_min(self, limit: int):
-        packet = Packet(0x21, 0x03, 0x20, 0x33, limit.to_bytes(), version=0x02)
-        await self._conn.sendPacket(packet)
-
-    async def enable_usb_ports(self, enabled: bool):
-        packet = Packet(0x21, 0x02, 0x20, 0x22, enabled.to_bytes(), version=0x02)
-        await self._conn.sendPacket(packet)
-
-    async def enable_dc_12v_port(self, enabled: bool):
-        packet = Packet(0x21, 0x05, 0x20, 0x51, enabled.to_bytes(), version=0x02)
-        await self._conn.sendPacket(packet)
-
-    async def enable_ac_ports(self, enabled: bool):
-        payload = bytes([1 if enabled else 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
-        packet = Packet(0x21, 0x05, 0x20, 0x42, payload, version=0x02)
-        await self._conn.sendPacket(packet)
+    @controls.switch(disable_grid_bypass, enabled=False)
+    async def enable_disable_grid_bypass(self, disabled: bool):
+        packet = Packet(
+            0x21, 0x02, 0x20, 0x60, bytes([1 if disabled else 0]), version=0x02
+        )
+        await self.send_packet(packet, raise_on_failure=True)

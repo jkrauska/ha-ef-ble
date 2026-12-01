@@ -1,10 +1,9 @@
 """EcoFlow BLE sensor"""
 
-import itertools
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any
+from dataclasses import dataclass, field, replace
+from enum import Enum, EnumType
+from typing import Any, Final, TypedDict, Unpack
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -14,816 +13,1093 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import (
     PERCENTAGE,
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     EntityCategory,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfFrequency,
+    UnitOfMass,
     UnitOfPower,
     UnitOfTemperature,
+    UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import DeviceConfigEntry
+from .const import CONF_EXTRA_BATTERY, DOMAIN
 from .eflib import DeviceBase
+from .eflib.device_mappings import extra_battery_indices
 from .eflib.devices import (
-    delta3_classic,
+    _delta3_base,
     delta_pro_3,
+    dpu,
+    powerpulse_ev,
     shp2,
+    shp3,
     smart_generator,
+    stream_microinverter,
+    wave2,
     wave3,
 )
-from .entity import EcoflowEntity
-
-_UPPER_WORDS = ["ac", "dc", "lv", "hv", "tt", "5p8"]
-
-
-def _auto_name_from_key(key: str):
-    return " ".join(
-        [
-            part.capitalize() if part.lower() not in _UPPER_WORDS else part.upper()
-            for part in key.split("_")
-        ]
-    )
-
-
-def _create_shp2_backup_channel_sensors():
-    """Create sensor descriptions for SHP2 backup channel info"""
-    sensors = {}
-
-    for i in range(1, shp2.Device.NUM_OF_CHANNELS + 1):
-        sensors.update(
-            {
-                f"ch{i}_ctrl_status": SensorEntityDescription(
-                    key=f"ch{i}_ctrl_status",
-                    device_class=SensorDeviceClass.ENUM,
-                    options=shp2.ControlStatus.options(include_unknown=False),
-                    translation_key="backup_ctrl_status",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"ch{i}_force_charge": SensorEntityDescription(
-                    key=f"ch{i}_force_charge",
-                    device_class=SensorDeviceClass.ENUM,
-                    options=shp2.ForceChargeStatus.options(include_unknown=False),
-                    translation_key="backup_force_charge",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"ch{i}_backup_rly1_cnt": SensorEntityDescription(
-                    key=f"ch{i}_backup_rly1_cnt",
-                    state_class=SensorStateClass.TOTAL,
-                    translation_key="backup_relay1_count",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-                f"ch{i}_backup_rly2_cnt": SensorEntityDescription(
-                    key=f"ch{i}_backup_rly2_cnt",
-                    state_class=SensorStateClass.TOTAL,
-                    translation_key="backup_relay2_count",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-                f"ch{i}_wake_up_charge_status": SensorEntityDescription(
-                    key=f"ch{i}_wake_up_charge_status",
-                    native_unit_of_measurement=PERCENTAGE,
-                    device_class=SensorDeviceClass.BATTERY,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    translation_key="backup_wakeup_charge",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"ch{i}_5p8_type": SensorEntityDescription(
-                    key=f"ch{i}_5p8_type",
-                    translation_key="backup_connector_type",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-            }
-        )
-
-    return sensors
-
-
-def _create_shp2_channel_sensors():
-    """Create sensor descriptions for SHP2 channel info"""
-    sensors = {}
-
-    for i in range(1, shp2.Device.NUM_OF_CHANNELS + 1):
-        sensors.update(
-            {
-                f"channel{i}_sn": SensorEntityDescription(
-                    key=f"channel{i}_sn",
-                    translation_key="channel_serial_number",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-                f"channel{i}_type": SensorEntityDescription(
-                    key=f"channel{i}_type",
-                    translation_key="channel_device_type",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-                f"channel{i}_capacity": SensorEntityDescription(
-                    key=f"channel{i}_capacity",
-                    native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-                    device_class=SensorDeviceClass.ENERGY_STORAGE,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                    suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-                    translation_key="channel_full_capacity",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"channel{i}_rate_power": SensorEntityDescription(
-                    key=f"channel{i}_rate_power",
-                    native_unit_of_measurement=UnitOfPower.WATT,
-                    device_class=SensorDeviceClass.POWER,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                    translation_key="channel_rated_power",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"channel{i}_battery_percentage": SensorEntityDescription(
-                    key=f"channel{i}_battery_percentage",
-                    native_unit_of_measurement=PERCENTAGE,
-                    device_class=SensorDeviceClass.BATTERY,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    translation_key="channel_battery_level",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"channel{i}_output_power": SensorEntityDescription(
-                    key=f"channel{i}_output_power",
-                    native_unit_of_measurement=UnitOfPower.WATT,
-                    device_class=SensorDeviceClass.POWER,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=1,
-                    translation_key="channel_output_power",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"channel{i}_battery_temp": SensorEntityDescription(
-                    key=f"channel{i}_battery_temp",
-                    native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-                    device_class=SensorDeviceClass.TEMPERATURE,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    translation_key="channel_battery_temperature",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"channel{i}_lcd_input": SensorEntityDescription(
-                    key=f"channel{i}_lcd_input",
-                    native_unit_of_measurement=UnitOfPower.WATT,
-                    device_class=SensorDeviceClass.POWER,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                    translation_key="channel_lcd_input_power",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"channel{i}_pv_status": SensorEntityDescription(
-                    key=f"channel{i}_pv_status",
-                    device_class=SensorDeviceClass.ENUM,
-                    options=shp2.PVStatus.options(include_unknown=False),
-                    translation_key="channel_pv_status",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_registry_enabled_default=False,
-                ),
-                f"channel{i}_pv_lv_input": SensorEntityDescription(
-                    key=f"channel{i}_pv_lv_input",
-                    native_unit_of_measurement=UnitOfPower.WATT,
-                    device_class=SensorDeviceClass.POWER,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                    translation_key="channel_pv_lv_input_power",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"channel{i}_pv_hv_input": SensorEntityDescription(
-                    key=f"channel{i}_pv_hv_input",
-                    native_unit_of_measurement=UnitOfPower.WATT,
-                    device_class=SensorDeviceClass.POWER,
-                    state_class=SensorStateClass.MEASUREMENT,
-                    suggested_display_precision=0,
-                    translation_key="channel_pv_hv_input_power",
-                    translation_placeholders={"channel": f"{i}"},
-                ),
-                f"channel{i}_error_code": SensorEntityDescription(
-                    key=f"channel{i}_error_code",
-                    state_class=SensorStateClass.MEASUREMENT,
-                    translation_key="channel_error_count",
-                    translation_placeholders={"channel": f"{i}"},
-                    entity_category=EntityCategory.DIAGNOSTIC,
-                ),
-            }
-        )
-
-    return sensors
+from .eflib.entity import units
+from .eflib.props.enums import IntFieldValue
+from .entity import (
+    DeviceNamedEntity,
+    EcoflowBatteryAddonEntity,
+    EcoflowEntity,
+    resolve_entity_description_keys,
+)
+from .registry import async_get_device
 
 
 @dataclass(frozen=True, kw_only=True)
 class EcoflowSensorEntityDescription[Device: DeviceBase](SensorEntityDescription):
     state_attribute_fields: list[str] = field(default_factory=list)
     native_unit_of_measurement_field: str | Callable[[Device], str] | None = None
+    indexed_range: range | None = None
+    name_field: str | None = None
 
 
-def _wave3_unit(dev: wave3.Device):
+class _SensorKwargs(TypedDict, total=False):
+    translation_key: str
+    translation_placeholders: dict[str, str]
+    indexed_range: range
+    entity_category: EntityCategory
+    state_attribute_fields: list[str]
+    name_field: str
+
+
+def battery(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=SensorDeviceClass.BATTERY,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def power(
+    key: str = "",
+    *,
+    enabled: bool = True,
+    precision: int | None = None,
+    state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        device_class=SensorDeviceClass.POWER,
+        state_class=state_class,
+        suggested_display_precision=precision,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def power_factor(
+    key: str = "",
+    *,
+    enabled: bool = False,
+    precision: int | None = 0,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=PERCENTAGE,
+        device_class=SensorDeviceClass.POWER_FACTOR,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=precision,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def energy(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        suggested_display_precision=3,
+        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def energy_storage(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY_STORAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def charge_capacity(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement="mAh",
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def voltage(
+    key: str = "",
+    *,
+    enabled: bool = True,
+    precision: int | None = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=precision,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def current(
+    key: str = "",
+    *,
+    enabled: bool = True,
+    precision: int | None = None,
+    state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=state_class,
+        suggested_display_precision=precision,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def signal_strength(
+    key: str = "", enabled: bool = False, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def temperature(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def _wave_unit(dev: "wave2.Device | wave3.Device"):
+    if isinstance(dev, wave3.Device):
+        return UnitOfTemperature.CELSIUS
+
     return (
         UnitOfTemperature.FAHRENHEIT
-        if dev.temp_unit is wave3.TemperatureUnit.FAHRENHEIT
+        if dev.temp_unit is units.Temperature.F
         else UnitOfTemperature.CELSIUS
     )
 
 
-SENSOR_TYPES: dict[str, SensorEntityDescription] = {
-    # Common
-    "battery_level": EcoflowSensorEntityDescription(
-        key="battery_level",
-        native_unit_of_measurement=PERCENTAGE,
-        device_class=SensorDeviceClass.BATTERY,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "battery_level_main": SensorEntityDescription(
-        key="battery_level_main",
-        native_unit_of_measurement=PERCENTAGE,
-        device_class=SensorDeviceClass.BATTERY,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "input_power": SensorEntityDescription(
-        key="input_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=0,
-    ),
-    "output_power": SensorEntityDescription(
-        key="output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=0,
-    ),
-    # SHP2
-    "grid_power": SensorEntityDescription(
-        key="grid_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=1,
-    ),
-    "in_use_power": SensorEntityDescription(
-        key="in_use_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    **{
-        f"circuit_power_{i}": SensorEntityDescription(
-            key=f"circuit_power_{i}",
-            device_class=SensorDeviceClass.POWER,
-            native_unit_of_measurement=UnitOfPower.WATT,
-            state_class=SensorStateClass.MEASUREMENT,
-            suggested_display_precision=2,
-            translation_key="circuit_power",
-            translation_placeholders={"index": f"{i:02}"},
-        )
-        for i in range(1, shp2.Device.NUM_OF_CIRCUITS + 1)
-    },
-    **{
-        f"circuit_current_{i}": SensorEntityDescription(
-            key=f"circuit_current_{i}",
-            device_class=SensorDeviceClass.CURRENT,
-            native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
-            suggested_display_precision=2,
-            entity_registry_enabled_default=False,
-            translation_key="circuit_current",
-            translation_placeholders={"index": f"{i:02}"},
-        )
-        for i in range(1, shp2.Device.NUM_OF_CIRCUITS + 1)
-    },
-    **{
-        f"channel_power_{i}": SensorEntityDescription(
-            key=f"channel_power_{i}",
-            device_class=SensorDeviceClass.POWER,
-            native_unit_of_measurement=UnitOfPower.WATT,
-            suggested_display_precision=2,
-            translation_key="channel_power",
-            translation_placeholders={"index": f"{i:02}"},
-        )
-        for i in range(1, shp2.Device.NUM_OF_CHANNELS + 1)
-    },
-    # SHP2 Backup Channel Info - dynamically generated
-    **_create_shp2_backup_channel_sensors(),
-    # SHP2 Energy Info - dynamically generated
-    **_create_shp2_channel_sensors(),
-    # DPU
-    **{
-        f"{sensor}_{measurement}": SensorEntityDescription(
-            key=f"{sensor}_{measurement}",
-            native_unit_of_measurement=UnitOfPower.WATT,
-            device_class=SensorDeviceClass.POWER,
-            state_class=SensorStateClass.MEASUREMENT,
-            translation_key=f"port_{measurement}",
-            translation_placeholders={"name": _auto_name_from_key(sensor)},
-            suggested_display_precision=2,
-        )
-        for measurement, sensor in itertools.product(
-            ["power"],
-            [
-                "lv_solar",
-                "hv_solar",
-                "ac_l1_1_out",
-                "ac_l1_2_out",
-                "ac_l2_1_out",
-                "ac_l2_2_out",
-                "ac_l14_out",
-                "ac_tt_out",
-                "ac_5p8_out",
-            ],
-        )
-    },
-    **{
-        f"battery_{i}_battery_level": SensorEntityDescription(
-            key=f"battery_{i}_battery_level",
-            native_unit_of_measurement=PERCENTAGE,
-            device_class=SensorDeviceClass.BATTERY,
-            state_class=SensorStateClass.MEASUREMENT,
-            translation_key="additional_battery_level",
-            translation_placeholders={"index": f"{i}"},
-            entity_registry_enabled_default=False,
-        )
-        for i in range(1, 6)
-    },
-    # River 3, Delta 3
-    "input_energy": SensorEntityDescription(
-        key="input_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "output_energy": SensorEntityDescription(
-        key="output_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "ac_input_power": SensorEntityDescription(
-        key="ac_input_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "ac_output_power": SensorEntityDescription(
-        key="ac_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "ac_input_energy": SensorEntityDescription(
-        key="ac_input_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "ac_output_energy": SensorEntityDescription(
-        key="ac_output_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "dc_input_power": SensorEntityDescription(
-        key="dc_input_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "dc_input_energy": SensorEntityDescription(
-        key="dc_input_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "dc_output_power": SensorEntityDescription(
-        key="dc_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "dc12v_output_power": SensorEntityDescription(
-        key="dc12v_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "dc12v_output_energy": SensorEntityDescription(
-        key="dc12v_output_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "usbc_output_power": SensorEntityDescription(
-        key="usbc_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "usbc_output_energy": SensorEntityDescription(
-        key="usbc_output_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "usba_output_power": SensorEntityDescription(
-        key="usba_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "usba_output_energy": SensorEntityDescription(
-        key="usba_output_energy",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        suggested_display_precision=3,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-    ),
-    "usbc2_output_power": SensorEntityDescription(
-        key="usbc2_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "usba2_output_power": SensorEntityDescription(
-        key="usba2_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "battery_input_power": SensorEntityDescription(
-        key="battery_input_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    "battery_output_power": SensorEntityDescription(
-        key="battery_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    "cell_temperature": SensorEntityDescription(
-        key="cell_temperature",
+def wave_temperature(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        entity_registry_enabled_default=False,
-    ),
-    "dc_port_input_power": SensorEntityDescription(
-        key="dc_port_input_power",
-        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement_field=_wave_unit,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def duration(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        device_class=SensorDeviceClass.DURATION,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        suggested_display_precision=2,
-    ),
-    "dc_port_2_input_power": SensorEntityDescription(
-        key="dc_port_input_power_2",
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        suggested_display_precision=2,
-    ),
-    "dc_port_state": SensorEntityDescription(
-        key="dc_port_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=delta3_classic.DCPortState.options(),
-    ),
-    "dc_port_2_state": SensorEntityDescription(
-        key="dc_port_2_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=delta3_classic.DCPortState.options(),
-    ),
-    "solar_input_power": SensorEntityDescription(
-        key="input_power_solar",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    "solar_input_power_2": SensorEntityDescription(
-        key="input_power_solar_2",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    # DP3
-    "ac_lv_output_power": SensorEntityDescription(
-        key="ac_lv_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "ac_hv_output_power": SensorEntityDescription(
-        key="ac_hv_output_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "solar_lv_power": SensorEntityDescription(
-        key="input_power_solar_lv",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    "solar_hv_power": SensorEntityDescription(
-        key="input_power_solar_hv",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
-    ),
-    "dc_lv_input_power": SensorEntityDescription(
-        key="dc_lv_input_power",
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        suggested_display_precision=2,
-    ),
-    "dc_hv_input_power": SensorEntityDescription(
-        key="dc_hv_input_power",
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=UnitOfPower.WATT,
-        suggested_display_precision=2,
-    ),
-    "dc_lv_input_state": SensorEntityDescription(
-        key="dc_lv_input_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=delta_pro_3.DCPortState.options(),
-    ),
-    "dc_hv_input_state": SensorEntityDescription(
-        key="dc_hv_input_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=delta_pro_3.DCPortState.options(),
-    ),
-    # Smart Generator
-    "xt150_battery_level": SensorEntityDescription(
-        key="xt150_battery_level",
-        native_unit_of_measurement=PERCENTAGE,
-        device_class=SensorDeviceClass.BATTERY,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "engine_state": SensorEntityDescription(
-        key="engine_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=smart_generator.EngineOpen.options(),
-    ),
-    "liquefied_gas_type": SensorEntityDescription(
-        key="liquefied_gas_type",
-        device_class=SensorDeviceClass.ENUM,
-        options=smart_generator.LiquefiedGasType.options(),
-    ),
-    "liquefied_gas_consumption": EcoflowSensorEntityDescription[smart_generator.Device](
-        key="liquefied_gas_consumption",
-        device_class=SensorDeviceClass.WEIGHT,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
-    ),
-    "generator_abnormal_state": SensorEntityDescription(
-        key="generator_abnormal_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=smart_generator.AbnormalState.options(),
-    ),
-    "sub_battery_soc": SensorEntityDescription(
-        key="sub_battery_soc",
-        native_unit_of_measurement=PERCENTAGE,
-        device_class=SensorDeviceClass.BATTERY,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "sub_battery_state": SensorEntityDescription(
-        key="sub_battery_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=smart_generator.SubBatteryState.options(),
-    ),
-    "fuel_type": SensorEntityDescription(
-        key="fuel_type",
-        device_class=SensorDeviceClass.ENUM,
-    ),
-    # Alternator Charger
-    "battery_temperature": SensorEntityDescription(
-        key="battery_temperature",
-        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "car_battery_voltage": SensorEntityDescription(
-        key="car_battery_voltage",
-        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
-        device_class=SensorDeviceClass.VOLTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "dc_power": SensorEntityDescription(
-        key="dc_power",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    # STREAM
-    "grid_voltage": SensorEntityDescription(
-        key="grid_voltage",
-        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
-        device_class=SensorDeviceClass.VOLTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=1,
-    ),
-    "grid_frequency": SensorEntityDescription(
-        key="grid_frequency",
+        suggested_unit_of_measurement=UnitOfTime.HOURS,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def frequency(
+    key: str = "",
+    *,
+    enabled: bool = True,
+    precision: int | None = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
         native_unit_of_measurement=UnitOfFrequency.HERTZ,
         device_class=SensorDeviceClass.FREQUENCY,
         state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=precision,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def _liquefied_gas_unit(dev: DeviceBase) -> str:
+    unit = getattr(dev, "liquefied_gas_unit", None)
+    if (
+        unit is not None
+        and getattr(unit, "value", -1) == smart_generator.LiquefiedGasUnit.LB.value
+    ):
+        return UnitOfMass.POUNDS
+    return UnitOfMass.KILOGRAMS
+
+
+def weight(
+    key: str = "",
+    enabled: bool = True,
+    unit: str | None = UnitOfMass.KILOGRAMS,
+    unit_field: "str | Callable[[DeviceBase], str] | None" = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        device_class=SensorDeviceClass.WEIGHT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=None if unit_field is not None else unit,
+        native_unit_of_measurement_field=unit_field,
         suggested_display_precision=2,
-    ),
-    "load_from_battery": SensorEntityDescription(
-        key="load_from_battery",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "load_from_grid": SensorEntityDescription(
-        key="load_from_grid",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    "load_from_pv": SensorEntityDescription(
-        key="load_from_pv",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    **{
-        f"ac_power_{i}": SensorEntityDescription(
-            key=f"ac_power_{i}",
-            native_unit_of_measurement=UnitOfPower.WATT,
-            device_class=SensorDeviceClass.POWER,
-            state_class=SensorStateClass.MEASUREMENT,
-            translation_key="port_power",
-            translation_placeholders={"name": f"AC ({i})"},
-        )
-        for i in range(3)
-    },
-    **{
-        f"pv_power_{i}": SensorEntityDescription(
-            key=f"pv_power_{i}",
-            native_unit_of_measurement=UnitOfPower.WATT,
-            device_class=SensorDeviceClass.POWER,
-            state_class=SensorStateClass.MEASUREMENT,
-            suggested_display_precision=1,
-            translation_key="port_power",
-            translation_placeholders={"name": f"PV ({i})"},
-        )
-        for i in range(5)
-    },
-    # Wave 3
-    "ambient_temperature": EcoflowSensorEntityDescription[wave3.Device](
-        key="ambient_temperature",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
-    ),
-    "ambient_humidity": SensorEntityDescription(
-        key="ambient_humidity",
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def humidity(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        native_unit_of_measurement=PERCENTAGE,
         device_class=SensorDeviceClass.HUMIDITY,
         state_class=SensorStateClass.MEASUREMENT,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def percentage(
+    key: str = "", enabled: bool = True, **kwargs: Unpack[_SensorKwargs]
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
         native_unit_of_measurement=PERCENTAGE,
-    ),
-    "operating_mode": SensorEntityDescription(
-        key="operating_mode",
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def enum(
+    key: str = "",
+    enabled: bool = True,
+    options: list[str] | type[IntFieldValue] | None = None,
+    name: str | None = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    if type(options) is EnumType and issubclass(options, IntFieldValue):
+        options = options.options()
+
+    return EcoflowSensorEntityDescription(
+        key=key,
+        name=name,
         device_class=SensorDeviceClass.ENUM,
-        options=wave3.OperatingMode.options(),
+        options=options,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def raw(
+    key: str = "",
+    enabled: bool = True,
+    state_class: SensorStateClass | None = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return EcoflowSensorEntityDescription(
+        key=key,
+        state_class=state_class,
+        entity_registry_enabled_default=enabled,
+        **kwargs,
+    )
+
+
+def port_power(
+    name: str,
+    *,
+    enabled: bool = True,
+    precision: int | None = None,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return power(
+        enabled=enabled,
+        precision=precision,
+        translation_key="port_power",
+        translation_placeholders={"name": name},
+        **kwargs,
+    )
+
+
+def port_voltage(
+    name: str,
+    *,
+    enabled: bool = False,
+    precision: int | None = 2,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return voltage(
+        enabled=enabled,
+        precision=precision,
+        translation_key="port_voltage",
+        translation_placeholders={"name": name},
+        entity_category=EntityCategory.DIAGNOSTIC,
+        **kwargs,
+    )
+
+
+def port_current(
+    name: str,
+    *,
+    enabled: bool = False,
+    precision: int | None = 2,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return current(
+        enabled=enabled,
+        precision=precision,
+        translation_key="port_current",
+        translation_placeholders={"name": name},
+        entity_category=EntityCategory.DIAGNOSTIC,
+        **kwargs,
+    )
+
+
+def port_temperature(
+    name: str,
+    *,
+    enabled: bool = False,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return temperature(
+        enabled=enabled,
+        translation_key="port_temperature",
+        translation_placeholders={"name": name},
+        entity_category=EntityCategory.DIAGNOSTIC,
+        **kwargs,
+    )
+
+
+def port_power_factor(
+    name: str,
+    *,
+    enabled: bool = False,
+    precision: int | None = 0,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return power_factor(
+        enabled=enabled,
+        precision=precision,
+        translation_key="port_power_factor",
+        translation_placeholders={"name": name},
+        **kwargs,
+    )
+
+
+def port_error_code(
+    name: str,
+    *,
+    enabled: bool = False,
+    **kwargs: Unpack[_SensorKwargs],
+) -> EcoflowSensorEntityDescription:
+    return raw(
+        enabled=enabled,
+        translation_key="port_error_code",
+        translation_placeholders={"name": name},
+        entity_category=EntityCategory.DIAGNOSTIC,
+        **kwargs,
+    )
+
+
+_circuit_range = range(
+    1, max(shp2.Device.NUM_OF_CIRCUITS, shp3.Device.NUM_OF_CIRCUITS) + 1
+)
+_shp2_channel_range = range(1, shp2.Device.NUM_OF_CHANNELS + 1)
+
+
+def shp2_channel(
+    fn: Callable[..., EcoflowSensorEntityDescription],
+    translation_key: str | None = None,
+    translation_placeholders: dict[str, str] | None = None,
+    **kwargs,
+) -> EcoflowSensorEntityDescription:
+    return fn(
+        translation_key=translation_key,
+        translation_placeholders=translation_placeholders or {"channel": "{n}"},
+        indexed_range=_shp2_channel_range,
+        **kwargs,
+    )
+
+
+def shp2_circuit(
+    fn: Callable[..., EcoflowSensorEntityDescription],
+    translation_key: str | None = None,
+    translation_placeholders: dict[str, str] | None = None,
+    **kwargs,
+) -> EcoflowSensorEntityDescription:
+    return fn(
+        translation_key=translation_key,
+        translation_placeholders=translation_placeholders or {"index": "{n:02d}"},
+        indexed_range=_circuit_range,
+        **kwargs,
+    )
+
+
+_SENSORS: Final[dict[str, SensorEntityDescription]] = {
+    # Common
+    "battery_level": battery(),
+    "battery_level_main": battery(),
+    "input_power": power(precision=0),
+    "output_power": power(precision=0),
+    "remaining_time_charging": duration(enabled=False),
+    "remaining_time_discharging": duration(enabled=False),
+    "total_energy": energy(),
+    # SHP2
+    "grid_power": power(precision=1),
+    "power_status": enum(options=shp2.PowerStatus),
+    "in_use_power": power(precision=2),
+    "circuit_power_{n}": shp2_circuit(
+        power,
+        "circuit_power",
+        precision=2,
+        translation_placeholders={"index": "{n:02d}"},
+        name_field="circuit_name_{n}",
     ),
-    "condensate_water_level": SensorEntityDescription(
-        key="condensate_water_level",
+    "circuit_current_{n}": shp2_circuit(
+        current, "circuit_current", precision=2, enabled=False, state_class=None
+    ),
+    "circuit_voltage_{n}": shp2_circuit(
+        voltage, "circuit_voltage", precision=1, enabled=False
+    ),
+    "circuit_status_{n}": shp2_circuit(
+        enum,
+        "circuit_status",
+        options=shp3.CircuitStatus,
+        name_field="circuit_name_{n}",
+    ),
+    "ch{n}_type": enum(
+        options=shp3.BackupChannelType,
+        translation_key="backup_channel_type",
+        translation_placeholders={"channel": "{n}"},
+        indexed_range=range(1, shp3.Device.NUM_OF_CHANNELS + 1),
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    "channel_power_{n}": shp2_channel(
+        power,
+        "channel_power",
+        precision=2,
+        state_class=None,
+        translation_placeholders={"index": "{n}"},
+    ),
+    # SHP2 ch info (backup channel)
+    "ch{n}_ctrl_status": shp2_channel(
+        enum,
+        "backup_ctrl_status",
+        options=shp2.ControlStatus,
+    ),
+    "ch{n}_backup_rly1_cnt": shp2_channel(
+        raw,
+        "backup_relay1_count",
+        enabled=False,
+        state_class=SensorStateClass.TOTAL,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    "ch{n}_backup_rly2_cnt": shp2_channel(
+        raw,
+        "backup_relay2_count",
+        enabled=False,
+        state_class=SensorStateClass.TOTAL,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    "ch{n}_wake_up_charge_status": shp2_channel(
+        battery,
+        "backup_wakeup_charge",
+        enabled=False,
+    ),
+    "ch{n}_5p8_type": shp2_channel(
+        raw,
+        "backup_connector_type",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    # SHP2 energy info (per-channel)
+    "channel{n}_sn": shp2_channel(
+        raw,
+        "channel_serial_number",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    "channel{n}_type": shp2_channel(
+        raw,
+        "channel_device_type",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    "channel{n}_capacity": shp2_channel(
+        energy_storage,
+        "channel_full_capacity",
+        enabled=False,
+    ),
+    "channel{n}_rate_power": shp2_channel(
+        power,
+        "channel_rated_power",
+        precision=0,
+        enabled=False,
+    ),
+    "channel{n}_battery_percentage": shp2_channel(
+        battery,
+        "channel_battery_level",
+    ),
+    "channel{n}_output_power": shp2_channel(
+        power,
+        "channel_output_power",
+        precision=1,
+    ),
+    "channel{n}_battery_temp": shp2_channel(
+        temperature,
+        "channel_battery_temperature",
+    ),
+    "channel{n}_lcd_input": shp2_channel(
+        power,
+        "channel_lcd_input_power",
+        precision=0,
+        enabled=False,
+    ),
+    "channel{n}_pv_status": shp2_channel(
+        enum, "channel_pv_status", enabled=False, options=shp2.PVStatus
+    ),
+    "channel{n}_pv_lv_input": shp2_channel(
+        power,
+        "channel_pv_lv_input_power",
+        precision=0,
+    ),
+    "channel{n}_pv_hv_input": shp2_channel(
+        power,
+        "channel_pv_hv_input_power",
+        precision=0,
+    ),
+    "channel{n}_error_code": shp2_channel(
+        raw,
+        "channel_error_count",
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
-    "sleep_state": SensorEntityDescription(
-        key="sleep_state",
-        device_class=SensorDeviceClass.ENUM,
-        options=wave3.SleepState.options(),
+    # DPU
+    "lv_solar_power": port_power("LV Solar", precision=2),
+    "lv_solar_voltage": port_voltage("LV Solar"),
+    "lv_solar_current": port_current("LV Solar"),
+    "lv_solar_temperature": port_temperature("LV Solar"),
+    "lv_solar_error_code": port_error_code("LV Solar"),
+    "hv_solar_power": port_power("HV Solar", precision=2),
+    "hv_solar_voltage": port_voltage("HV Solar"),
+    "hv_solar_current": port_current("HV Solar"),
+    "hv_solar_temperature": port_temperature("HV Solar"),
+    "hv_solar_error_code": port_error_code("HV Solar"),
+    "ac_5p8_in_power": port_power("AC 5P8 In", precision=2),
+    "ac_5p8_in_voltage": port_voltage("AC 5P8 In"),
+    "ac_5p8_in_current": port_current("AC 5P8 In"),
+    "ac_5p8_in_type": enum(
+        key="ac_5p8_in_type",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        options=dpu.Access5p8InputType,
     ),
-    "pcs_fan_level": SensorEntityDescription(
-        key="pcs_fan_level",
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE,
+    "ac_c20_in_power": port_power("AC C20 In", precision=2),
+    "ac_c20_in_voltage": port_voltage("AC C20 In"),
+    "ac_c20_in_current": port_current("AC C20 In"),
+    "ac_c20_in_type": raw(
+        key="ac_c20_in_type",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
-    "in_drainage": SensorEntityDescription(
-        key="in_drainage",
+    "usb1_out_power": port_power("USB (1) Out", precision=2),
+    "usb1_out_voltage": port_voltage("USB (1) Out"),
+    "usb1_out_current": port_current("USB (1) Out"),
+    "usb2_out_power": port_power("USB (2) Out", precision=2),
+    "usb2_out_voltage": port_voltage("USB (2) Out"),
+    "usb2_out_current": port_current("USB (2) Out"),
+    "typec1_out_power": port_power("USB-C (1) Out", precision=2),
+    "typec1_out_voltage": port_voltage("USB-C (1) Out"),
+    "typec1_out_current": port_current("USB-C (1) Out"),
+    "typec2_out_power": port_power("USB-C (2) Out", precision=2),
+    "typec2_out_voltage": port_voltage("USB-C (2) Out"),
+    "typec2_out_current": port_current("USB-C (2) Out"),
+    "anderson_out_power": port_power("Anderson Out", precision=2),
+    "anderson_out_voltage": port_voltage("Anderson Out"),
+    "anderson_out_current": port_current("Anderson Out"),
+    "anderson_out_error_code": port_error_code("Anderson Out"),
+    "ac_l1_1_out_power": port_power("AC L1 (1) Out", precision=2),
+    "ac_l1_1_out_voltage": port_voltage("AC L1 (1) Out"),
+    "ac_l1_1_out_current": port_current("AC L1 (1) Out"),
+    "ac_l1_1_out_power_factor": port_power_factor("AC L1 (1) Out"),
+    "ac_l1_2_out_power": port_power("AC L1 (2) Out", precision=2),
+    "ac_l1_2_out_voltage": port_voltage("AC L1 (2) Out"),
+    "ac_l1_2_out_current": port_current("AC L1 (2) Out"),
+    "ac_l1_2_out_power_factor": port_power_factor("AC L1 (2) Out"),
+    "ac_l2_1_out_power": port_power("AC L2 (1) Out", precision=2),
+    "ac_l2_1_out_voltage": port_voltage("AC L2 (1) Out"),
+    "ac_l2_1_out_current": port_current("AC L2 (1) Out"),
+    "ac_l2_1_out_power_factor": port_power_factor("AC L2 (1) Out"),
+    "ac_l2_2_out_power": port_power("AC L2 (2) Out", precision=2),
+    "ac_l2_2_out_voltage": port_voltage("AC L2 (2) Out"),
+    "ac_l2_2_out_current": port_current("AC L2 (2) Out"),
+    "ac_l2_2_out_power_factor": port_power_factor("AC L2 (2) Out"),
+    "ac_tt_out_power": port_power("AC TT Out", precision=2),
+    "ac_tt_out_voltage": port_voltage("AC TT Out"),
+    "ac_tt_out_current": port_current("AC TT Out"),
+    "ac_tt_out_power_factor": port_power_factor("AC TT Out"),
+    "ac_l14_out_power": port_power("AC L14 Out", precision=2),
+    "ac_l14_out_voltage": port_voltage("AC L14 Out"),
+    "ac_l14_out_current": port_current("AC L14 Out"),
+    "ac_l14_out_power_factor": port_power_factor("AC L14 Out"),
+    "ac_5p8_out_power": port_power("AC 5P8 Out", precision=2),
+    "ac_5p8_out_voltage": port_voltage("AC 5P8 Out"),
+    "ac_5p8_out_current": port_current("AC 5P8 Out"),
+    "ac_5p8_out_power_factor": port_power_factor("AC 5P8 Out"),
+    # DPU X
+    "dev_sleep_state": raw(),
+    "ac_nema_5_20_1_power": port_power("AC NEMA 5-20 (1) Out", precision=2),
+    "ac_nema_5_20_1_current": port_current("AC NEMA 5-20 (1) Out"),
+    "ac_nema_5_20_2_power": port_power("AC NEMA 5-20 (2) Out", precision=2),
+    "ac_nema_5_20_2_current": port_current("AC NEMA 5-20 (2) Out"),
+    "ac_nema_l14_30_power": port_power("AC NEMA L14-30 Out", precision=2),
+    "ac_nema_l14_30_current": port_current("AC NEMA L14-30 Out"),
+    "ac_nema_14_50_power": port_power("AC NEMA 14-50 Out", precision=2),
+    "ac_nema_14_50_current": port_current("AC NEMA 14-50 Out"),
+    "ac_5p8_out_type": enum(
+        key="ac_5p8_out_type",
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        options=dpu.Access5p8OutputType,
     ),
-    "drainage_mode": SensorEntityDescription(
-        key="drainage_mode",
+    "battery_voltage": port_voltage(
+        "Battery",
+        state_attribute_fields=["max_cell_voltage", "min_cell_voltage"],
     ),
-    "lcd_show_temp_type": SensorEntityDescription(
-        key="lcd_show_temp_type",
+    "battery_current": port_current("Battery"),
+    "dc_inverter_temperature": port_temperature("DC Inverter"),
+    "dc_inverter_error_code": port_error_code("DC Inverter"),
+    "ac_inverter_temperature": port_temperature("AC Inverter"),
+    "ac_inverter_error_code": port_error_code("AC Inverter"),
+    "system_temperature": port_temperature("System"),
+    # Delta Pro
+    "inverter_dc_temperature": port_temperature("Inverter DC"),
+    "mppt_temperature": port_temperature("MPPT"),
+    "mppt_output_power": port_power(
+        "MPPT Output",
+        enabled=False,
+        precision=1,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
-    "temp_indoor_supply_air": EcoflowSensorEntityDescription(
-        key="temp_indoor_supply_air",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    "mppt_output_voltage": port_voltage("MPPT Output", precision=1),
+    # River 3, Delta 3
+    "input_energy": energy(),
+    "output_energy": energy(),
+    "ac_input_power": power(precision=2),
+    "ac_input_voltage": voltage(precision=1, enabled=False),
+    "ac_input_current": current(precision=2, enabled=False),
+    "ac_output_power": power(precision=2),
+    "ac_output_voltage": voltage(precision=2, enabled=False),
+    "ac_output_current": current(precision=2, enabled=False),
+    "ac_input_energy": energy(),
+    "ac_output_energy": energy(),
+    "dc_input_power": power(precision=2),
+    "dc_input_energy": energy(),
+    "dc_output_power": power(precision=2),
+    "dc_output_energy": energy(),
+    "dc12v_output_power": power(precision=2),
+    "dc12v_output_energy": energy(),
+    "usba_output_power": power(),
+    "usba_output_energy": energy(),
+    "usba2_output_power": power(),
+    "usbc_output_power": power(),
+    "usbc_output_energy": energy(),
+    "usbc2_output_power": power(),
+    "usbc3_output_power": power(),
+    # Rapid Pro 320W six-port telemetry
+    "usb_c1_power": port_power("USB-C 1", precision=2),
+    "usb_c1_voltage": port_voltage("USB-C 1"),
+    "usb_c1_current": port_current("USB-C 1"),
+    "usb_c2_power": port_power("USB-C 2", precision=2),
+    "usb_c2_voltage": port_voltage("USB-C 2"),
+    "usb_c2_current": port_current("USB-C 2"),
+    "usb_c3_power": port_power("USB-C 3", precision=2),
+    "usb_c3_voltage": port_voltage("USB-C 3"),
+    "usb_c3_current": port_current("USB-C 3"),
+    "usb_c4_power": port_power("USB-C 4", precision=2),
+    "usb_c4_voltage": port_voltage("USB-C 4"),
+    "usb_c4_current": port_current("USB-C 4"),
+    "usb_a1_power": port_power("USB-A 1", precision=2),
+    "usb_a1_voltage": port_voltage("USB-A 1"),
+    "usb_a1_current": port_current("USB-A 1"),
+    "pogo_power": port_power("Pogo", precision=2),
+    "pogo_voltage": port_voltage("Pogo"),
+    "pogo_current": port_current("Pogo"),
+    "qc_usb1_output_power": power(),
+    "qc_usb2_output_power": power(),
+    "battery_input_power": power(enabled=False),
+    "battery_output_power": power(enabled=False),
+    "cell_temperature": temperature(enabled=False),
+    "dc_port_input_power": power(precision=2),
+    "dc_port_2_input_power": power("dc_port_input_power_2", precision=2),
+    "dc_port_state": enum(options=_delta3_base.DCPortState),
+    "dc_port_2_state": enum(options=_delta3_base.DCPortState),
+    "solar_input_power": power("input_power_solar", enabled=False),
+    "solar_input_power_2": power("input_power_solar_2", enabled=False),
+    # DP3
+    "ac_lv_output_power": power(precision=2),
+    "ac_hv_output_power": power(precision=2),
+    "ac_lv_tt30_output_power": power(precision=2, enabled=False),
+    "solar_lv_power": power("input_power_solar_lv", enabled=False),
+    "solar_hv_power": power("input_power_solar_hv", enabled=False),
+    "dc_lv_input_power": power(precision=2),
+    "dc_hv_input_power": power(precision=2),
+    "dc_lv_input_state": enum(options=delta_pro_3.DCPortState),
+    "dc_hv_input_state": enum(options=delta_pro_3.DCPortState),
+    "state_of_health": percentage(
+        enabled=False, entity_category=EntityCategory.DIAGNOSTIC
     ),
-    "temp_indoor_return_air": EcoflowSensorEntityDescription(
-        key="temp_indoor_return_air",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    "battery_remaining_capacity": charge_capacity(enabled=False),
+    "battery_full_capacity": charge_capacity(
+        enabled=False, entity_category=EntityCategory.DIAGNOSTIC
     ),
-    "temp_outdoor_ambient": EcoflowSensorEntityDescription(
-        key="temp_outdoor_ambient",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    "battery_cycles": raw(
+        enabled=False,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
-    "temp_condenser": EcoflowSensorEntityDescription(
-        key="temp_condenser",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    # Smart Generator
+    "xt150_battery_level": battery(),
+    "engine_state": enum(options=smart_generator.EngineOpen),
+    "liquefied_gas_type": enum(options=smart_generator.LiquefiedGasType),
+    "liquefied_gas_consumption": weight(unit_field=_liquefied_gas_unit),
+    "liquefied_gas_remaining": weight(unit_field=_liquefied_gas_unit),
+    "generator_abnormal_state": enum(options=smart_generator.AbnormalState),
+    "sub_battery_soc": battery(),
+    "sub_battery_state": enum(options=smart_generator.SubBatteryState),
+    "fuel_type": enum(),
+    # Alternator Charger
+    "battery_temperature": temperature(),
+    "car_battery_voltage": voltage(),
+    "dc_power": power(),
+    # STREAM
+    "grid_connection_status": enum(
+        enabled=False,
+        options=stream_microinverter.GridStatus,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
-    "temp_evaporator": EcoflowSensorEntityDescription(
-        key="temp_evaporator",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    "grid_voltage": voltage(precision=1),
+    "grid_frequency": frequency(precision=2),
+    "grid_current": current(precision=2),
+    "load_system": power(),
+    "load_from_battery": power(),
+    "load_from_grid": power(),
+    "load_from_pv": power(),
+    "ac_power_{n}": port_power("AC ({n})", indexed_range=range(3)),
+    "ac_power_1_1": port_power("AC (1-1)"),
+    "ac_power_1_2": port_power("AC (1-2)"),
+    "ac_power_1_3": port_power("AC (1-3)"),
+    "ac_power_2_1": port_power("AC (2-1)"),
+    "ac_power_2_2": port_power("AC (2-2)"),
+    "ac_power_2_3": port_power("AC (2-3)"),
+    "pv_power_{n}": port_power("PV ({n})", precision=1, indexed_range=range(5)),
+    "pv_power_sum": power(precision=1, translation_key="pv_power_sum"),
+    # Smart Meter
+    "grid_energy": energy(),
+    "l{n}_power": port_power("L{n}", enabled=False, indexed_range=range(4)),
+    "l{n}_current": current(
+        enabled=False,
+        translation_key="port_current",
+        translation_placeholders={"name": "L{n}"},
+        indexed_range=range(4),
     ),
-    "temp_compressor_discharge": EcoflowSensorEntityDescription(
-        key="temp_compressor_discharge",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement_field=_wave3_unit,
+    "l{n}_voltage": voltage(
+        enabled=False,
+        translation_key="port_voltage",
+        translation_placeholders={"name": "L{n}"},
+        indexed_range=range(4),
     ),
+    "l{n}_energy": energy(
+        enabled=False,
+        translation_key="port_energy",
+        translation_placeholders={"name": "L{n}"},
+        indexed_range=range(4),
+    ),
+    # Wave 3
+    "wifi_rssi": signal_strength(enabled=False),
+    "ambient_temperature": wave_temperature(),
+    "ambient_humidity": humidity(),
+    # "operating_mode": enum(options=wave3.OperatingMode),
+    "condensate_water_level": percentage(),
+    "sleep_state": enum(options=wave3.SleepState),
+    "in_drainage": raw(),
+    "drainage_mode": raw(),
+    "temp_indoor_supply_air": wave_temperature(),
+    "temp_indoor_return_air": wave_temperature(),
+    "temp_outdoor_ambient": wave_temperature(),
+    "temp_condenser": wave_temperature(),
+    "temp_evaporator": wave_temperature(),
+    "temp_compressor_discharge": wave_temperature(),
     # Delta 2
-    "dc12v_output_voltage": SensorEntityDescription(
-        key="dc12v_output_voltage",
-        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
-        device_class=SensorDeviceClass.VOLTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
+    "max_cell_voltage": voltage(
+        precision=3, enabled=False, entity_category=EntityCategory.DIAGNOSTIC
     ),
-    "dc12v_output_current": SensorEntityDescription(
-        key="dc12v_output_current",
-        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
-        device_class=SensorDeviceClass.CURRENT,
-        state_class=SensorStateClass.MEASUREMENT,
-        suggested_display_precision=2,
+    "min_cell_voltage": voltage(
+        precision=3, enabled=False, entity_category=EntityCategory.DIAGNOSTIC
+    ),
+    "dc12v_output_voltage": voltage(precision=2, enabled=False),
+    "dc12v_output_current": current(precision=2, enabled=False),
+    "dc_input_voltage": voltage(precision=2, enabled=False),
+    "dc_input_current": current(precision=2, enabled=False),
+    "xt60_input_power": power(),
+    "xt60_1_input_power": power(),
+    "xt60_2_input_power": power(),
+    "pv_current_{n}": current(
+        precision=2,
+        translation_key="port_current",
+        translation_placeholders={"name": "PV ({n})"},
+        indexed_range=range(1, 3),
+        enabled=False,
+    ),
+    "pv_voltage_{n}": voltage(
+        precision=1,
+        translation_key="port_voltage",
+        translation_placeholders={"name": "PV ({n})"},
+        indexed_range=range(1, 3),
+        enabled=False,
+    ),
+    # Wave 2
+    "outlet_temperature": wave_temperature(),
+    "power_battery": power(precision=0),
+    "power_psdr": power(precision=0),
+    "power_mppt": power(precision=0),
+    "water_level": enum(options=wave2.WaterLevel),
+    # PowerStream
+    "lcd_battery_level": battery(
+        enabled=False, entity_category=EntityCategory.DIAGNOSTIC
+    ),
+    "bms_battery_level": battery(
+        enabled=False, entity_category=EntityCategory.DIAGNOSTIC
+    ),
+    "battery_power": power(precision=1),
+    "inverter_temperature": temperature(),
+    "inverter_current": current(precision=2),
+    "inverter_power": power(precision=0),
+    "inverter_voltage": voltage(precision=1),
+    "inverter_frequency": frequency(precision=1),
+    "pv_temperature_{n}": temperature(
+        translation_key="port_temperature",
+        translation_placeholders={"name": "PV ({n})"},
+        indexed_range=range(1, 3),
+    ),
+    "llc_temperature": temperature(),
+    # PowerPulse EV
+    "ac_plug_state": enum(options=powerpulse_ev.AcPlugState),
+    # unsupported
+    "collecting_data": enum(
+        name="Collecting data",
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
 }
+
+SENSOR_TYPES: Final[dict[str, SensorEntityDescription]] = (
+    resolve_entity_description_keys(_SENSORS)
+)
+
+
+_BATTERY_ADDON_SENSORS: Final = {
+    "battery_{n}_battery_level": battery(translation_key="battery_level"),
+    "battery_{n}_cell_temperature": temperature(translation_key="cell_temperature"),
+    "battery_{n}_voltage": port_voltage(
+        "Battery",
+        state_attribute_fields=[
+            "battery_{n}_max_cell_voltage",
+            "battery_{n}_min_cell_voltage",
+        ],
+    ),
+    "battery_{n}_max_cell_voltage": voltage(
+        precision=3,
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="max_cell_voltage",
+    ),
+    "battery_{n}_min_cell_voltage": voltage(
+        precision=3,
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="min_cell_voltage",
+    ),
+    "battery_{n}_input_power": power(precision=0, translation_key="input_power"),
+    "battery_{n}_output_power": power(precision=0, translation_key="output_power"),
+    "battery_{n}_remaining_capacity": charge_capacity(
+        enabled=False, translation_key="battery_remaining_capacity"
+    ),
+    "battery_{n}_full_capacity": charge_capacity(
+        enabled=False,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="battery_full_capacity",
+    ),
+    "battery_{n}_cycles": raw(
+        enabled=False,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="battery_cycles",
+    ),
+}
+
+
+def _sensor_class(sensor: str) -> "type[EcoflowSensor]":
+    description = SENSOR_TYPES[sensor]
+    has_device_name = (
+        isinstance(description, EcoflowSensorEntityDescription)
+        and description.name_field is not None
+    )
+    return EcoflowNamedSensor if has_device_name else EcoflowSensor
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: DeviceConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add sensors for passed config_entry in HA."""
     device = config_entry.runtime_data
 
     new_sensors = [
-        EcoflowSensor(device, sensor)
+        _sensor_class(sensor)(device, sensor)
         for sensor in SENSOR_TYPES
         if hasattr(device, sensor)
     ]
 
     if new_sensors:
         async_add_entities(new_sensors)
+
+    if battery_entities := _get_extra_battery_entities(
+        hass=hass,
+        device=device,
+        conf=config_entry.data.get(CONF_EXTRA_BATTERY),
+        config_entry_id=config_entry.entry_id,
+    ):
+        async_add_entities(battery_entities)
+
+
+def _get_extra_battery_entities(
+    hass: HomeAssistant,
+    device: DeviceBase,
+    conf: list[str] | None,
+    config_entry_id: str,
+):
+    available_indices = extra_battery_indices(device)
+
+    if not available_indices:
+        return []
+
+    if conf is not None:
+        enabled_indices = {int(i) for i in conf}
+    else:
+        enabled_indices = {
+            i
+            for i in available_indices
+            if getattr(device, f"battery_{i}_enabled", False)
+        }
+
+    registry = dr.async_get(hass)
+    for battery_index in available_indices:
+        if battery_index not in enabled_indices:
+            identifier = (DOMAIN, f"{device.address}_battery_{battery_index}")
+            if dev_entry := async_get_device(
+                registry,
+                identifiers={identifier},
+                config_entry_id=config_entry_id,
+            ):
+                registry.async_remove_device(dev_entry.id)
+
+    battery_entities: list[EcoflowBatteryAddonSensor] = []
+    for battery_index in enabled_indices:
+        if battery_index not in available_indices:
+            continue
+
+        for template_key, desc in _BATTERY_ADDON_SENSORS.items():
+            attr_name = template_key.replace("{n}", str(battery_index))
+            if not hasattr(device, attr_name):
+                continue
+
+            battery_entities.append(
+                EcoflowBatteryAddonSensor(
+                    device=device,
+                    sensor=attr_name,
+                    description=replace(
+                        desc,
+                        key=attr_name,
+                        state_attribute_fields=[
+                            attr.replace("{n}", str(battery_index))
+                            for attr in desc.state_attribute_fields
+                        ],
+                    ),
+                    battery_index=battery_index,
+                )
+            )
+
+    return battery_entities
 
 
 class EcoflowSensor(EcoflowEntity, SensorEntity):
@@ -834,7 +1110,7 @@ class EcoflowSensor(EcoflowEntity, SensorEntity):
         super().__init__(device)
 
         self._sensor = sensor
-        self._attr_unique_id = f"{device.name}_{sensor}"
+        self._attr_unique_id = f"ef_{device.serial_number}_{sensor}"
 
         if sensor in SENSOR_TYPES:
             self.entity_description = SENSOR_TYPES[sensor]
@@ -846,6 +1122,10 @@ class EcoflowSensor(EcoflowEntity, SensorEntity):
             if isinstance(self.entity_description, EcoflowSensorEntityDescription)
             else []
         )
+
+        self._register_update_callback(None, sensor)
+        for attribute_field in self._attribute_fields:
+            self._register_update_callback(None, attribute_field)
 
     @property
     def native_value(self):
@@ -878,12 +1158,46 @@ class EcoflowSensor(EcoflowEntity, SensorEntity):
             if hasattr(self._device, field_name)
         }
 
-    async def async_added_to_hass(self):
-        """Run when this Entity has been added to HA."""
-        await super().async_added_to_hass()
-        self._device.register_callback(self.async_write_ha_state, self._sensor)
 
-    async def async_will_remove_from_hass(self):
-        """Entity being removed from hass."""
-        await super().async_will_remove_from_hass()
-        self._device.remove_callback(self.async_write_ha_state, self._sensor)
+class EcoflowNamedSensor(DeviceNamedEntity, EcoflowSensor):
+    """Sensor whose display name comes from a device field (see DeviceNamedEntity)"""
+
+
+class EcoflowBatteryAddonSensor(EcoflowBatteryAddonEntity, SensorEntity):
+    def __init__(
+        self,
+        device: DeviceBase,
+        sensor: str,
+        description: SensorEntityDescription,
+        battery_index: int,
+    ) -> None:
+        super().__init__(device=device, battery_index=battery_index)
+        self._sensor = sensor
+        self._attr_unique_id = f"ef_{device.serial_number}_{description.key}"
+        self._attr_native_value = getattr(device, sensor, None)
+        self.entity_description = description
+        if self.entity_description.translation_key is None:
+            self._attr_translation_key = self.entity_description.key
+
+        self._attribute_fields = (
+            description.state_attribute_fields
+            if isinstance(description, EcoflowSensorEntityDescription)
+            else []
+        )
+
+        self._register_update_callback(None, sensor)
+        for attribute_field in self._attribute_fields:
+            self._register_update_callback(None, attribute_field)
+
+    @property
+    def native_value(self):
+        return getattr(self._device, self._sensor, None)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        prefix = f"battery_{self._battery_index}_"
+        return {
+            field_name.removeprefix(prefix): getattr(self._device, field_name)
+            for field_name in self._attribute_fields
+            if hasattr(self._device, field_name)
+        }

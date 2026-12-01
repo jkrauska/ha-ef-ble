@@ -1,22 +1,83 @@
 import abc
+import asyncio
 import time
 from collections import defaultdict
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import Any, ClassVar, overload
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
-from bleak_retry_connector import MAX_CONNECT_ATTEMPTS
 
-from .connection import Connection, ConnectionState, DisconnectListener
-from .logging_util import DeviceLogger, LogOptions
+from .connection import (
+    Connection,
+    ConnectionState,
+    ConnectionStateListener,
+    DataReceivedListener,
+    DataSendListener,
+    DisconnectListener,
+    PacketParsedListener,
+    PacketReceivedListener,
+    SessionKeyDerivedListener,
+)
+from .exceptions import NotConnectedError
+from .listeners import ListenerGroup, ListenerRegistry
+from .logging_util import (
+    ConnectionLog,
+    DeviceDiagnosticsCollector,
+    DeviceLogger,
+    LogOptions,
+    caller_chain,
+)
 from .packet import Packet
+from .props.raw_data_props import Literal
+from .props.updatable_props import Field, UpdatableProps
+
+# Seconds to wait after authentication before falling back to a field's
+# `default_when_missing` value (covers devices that withhold a whole message while the
+# related hardware is off, e.g. the inverter heartbeat while AC output is off).
+MISSING_DEFAULT_GRACE = 10
+
+
+@dataclass(frozen=True)
+class DeviceOption[T]:
+    """
+    Advanced per-device option a device class can declare in `ADVANCED_OPTIONS`
+
+    Values come from the caller via `with_advanced_options` and are read back with
+    `DeviceBase.advanced_option`; `key` identifies the option to whoever supplies it.
+    """
+
+    key: str
+    default: T
+
+
+class _Listeners(ListenerRegistry):
+    on_packet_received: ListenerGroup[PacketReceivedListener]
+    on_disconnect: ListenerGroup[DisconnectListener]
+    on_connection_state_change: ListenerGroup[ConnectionStateListener]
+    on_packet_parsed: ListenerGroup[PacketParsedListener]
+    on_data_received: ListenerGroup[DataReceivedListener]
+    on_data_send: ListenerGroup[DataSendListener]
+    on_session_key_derived: ListenerGroup[SessionKeyDerivedListener]
 
 
 class DeviceBase(abc.ABC):
     """Device Base"""
 
     MANUFACTURER_KEY = 0xB5B5
+
+    NAME_PREFIX: str
+    AUTH_TOKEN_LOWERCASE = False
+    SN_PREFIX: tuple[bytes, ...] | bytes
+
+    ADVANCED_OPTIONS: ClassVar[tuple[DeviceOption, ...]] = ()
+    # What a field guarded by an option reads while that option is off, so the limit
+    # a model enforces can be named without instantiating it
+    LOCKED_OPTION_VALUES: ClassVar[Mapping[DeviceOption, Any]] = {}
+
+    _listeners = _Listeners.create()
 
     @classmethod
     @abc.abstractmethod
@@ -27,8 +88,9 @@ class DeviceBase(abc.ABC):
     ) -> None:
         self._sn = sn
         # We can't use advertisement name here - it's prone to change to "Ecoflow-dev"
-        self._name = self.NAME_PREFIX + self._sn[-4:]
-        self._name_by_user = self._name
+        self._default_name = self.NAME_PREFIX + self._sn[-4:]
+        self._name = self._default_name
+        self._name_by_user = None
         self._ble_dev = ble_dev
         self._address = ble_dev.address
 
@@ -41,7 +103,8 @@ class DeviceBase(abc.ABC):
             sn,
         )
 
-        self._conn = None
+        self._conn: Connection | None = None
+        self._connection_event = asyncio.Event()
         self._callbacks = set()
         self._callbacks_map = {}
         self._state_update_callbacks: dict[str, set[Callable[[Any], None]]] = (
@@ -51,13 +114,21 @@ class DeviceBase(abc.ABC):
         self._last_updated = 0
         self._props_to_update = set()
         self._wait_until_throttle = 0
+        self._packet_version = 0x03
 
         self._reconnect_disabled = False
-        self._disconnect_listeners: list[DisconnectListener] = []
+        self._advanced_options: dict[str, Any] = {}
+        self._options = Connection.Options()
+        self._diagnostics = DeviceDiagnosticsCollector(self)
+
+        self._manufacturer_data = adv_data.manufacturer_data[self.MANUFACTURER_KEY]
+
+        if UpdatableProps.is_props(self) and self.fields_with_missing_default():
+            self.on_connection_state_change(self._schedule_missing_field_defaults)
 
     @property
     def device(self):
-        return self.__doc__ if self.__doc__ else ""
+        return self.__doc__ or ""
 
     @property
     def address(self):
@@ -68,8 +139,8 @@ class DeviceBase(abc.ABC):
         return self._name
 
     @property
-    def name_by_user(self):
-        return self._name_by_user
+    def name_by_user(self) -> str:
+        return self._name_by_user if self._name_by_user is not None else self.name
 
     @property
     def serial_number(self):
@@ -83,13 +154,121 @@ class DeviceBase(abc.ABC):
     def is_connected(self) -> bool:
         return self._conn is not None and self._conn.is_connected
 
+    def update_ble_device(self, ble_dev: BLEDevice):
+        self._ble_dev = ble_dev
+        if self._conn is not None:
+            self._conn.update_ble_device(ble_dev)
+
     @property
     def packet_version(self) -> int:
-        return 0x03
+        return self._packet_version
+
+    @property
+    def auth_header_dst(self) -> int:
+        return 0x35
 
     @property
     def connection_state(self):
-        return None if self._conn is None else self._conn._state
+        return None if self._conn is None else self._conn._connection_state
+
+    def set_connection_state(
+        self,
+        state: ConnectionState,
+        exc: Exception | type[Exception] | None = None,
+    ) -> None:
+        if self._conn is None:
+            return
+        self._conn.set_state(state, exc)
+
+    @property
+    def diagnostics(self):
+        return self._diagnostics
+
+    @cached_property
+    def scan_record(self):
+        return _ScanRecordV2.from_manufacturer_data(self._manufacturer_data)
+
+    def add_timer_task(
+        self,
+        coro: Callable[[], Coroutine],
+        interval: float = 30,
+        event_loop: asyncio.AbstractEventLoop | None = None,
+    ):
+        def _register_timer_task(state: ConnectionState):
+            if state.authenticated:
+                self._conn.add_timer_task(coro, interval, event_loop)
+
+        self.on_connection_state_change(_register_timer_task)
+
+    async def send_packet(
+        self,
+        packet: Packet,
+        *,
+        wait_for_response: bool = True,
+        raise_on_failure: bool = False,
+    ) -> None:
+        """
+        Send `packet` to the device, tolerating a link that is down
+
+        `_conn` is `None` for the whole disconnect/reconnect window, so every send has
+        to cope with it. Background traffic (time sync, heartbeat polls, auto-replies)
+        is best-effort and silently dropped, which is the default here. A user-initiated
+        command must not be lost without notice, so those pass `raise_on_failure=True`:
+        `NotConnectedError` when there is no live link or it drops mid-send, and the
+        underlying `BleakError` when the write fails after retries, so a swallowed write
+        is never reported as success. A command whose write and response both completed
+        counts as delivered even if the link drops immediately afterwards.
+
+        Parameters
+        ----------
+        packet
+            Packet to deliver.
+        wait_for_response
+            Forwarded to `Connection.send_packet`.
+        raise_on_failure
+            Raise instead of dropping the packet when it cannot be delivered.
+        """
+        conn = self._conn
+        if conn is None:
+            if raise_on_failure:
+                raise NotConnectedError(
+                    f"{self.name}: cannot send packet, device is not connected"
+                )
+            return
+        await conn.send_packet(
+            packet,
+            wait_for_response=wait_for_response,
+            raise_on_failure=raise_on_failure,
+        )
+
+    def call_later(
+        self,
+        delay: float,
+        callback: Callable[[], None],
+        key: str | None = None,
+    ) -> None:
+        """
+        Schedule `callback` to run after `delay` seconds on the event loop
+
+        All scheduled callbacks are automatically cancelled on disconnect. When `key` is
+        provided, any previously scheduled callback with the same key is cancelled
+        first, making repeated calls act as a debounce/reschedule.
+
+        Parameters
+        ----------
+        delay
+            Seconds to wait before invoking the callback.
+        callback
+            Function to call when the timer fires.
+        key
+            Optional deduplication key. When set, a new call with the same key cancels
+            the previous one.
+        """
+        # `_conn` is None during a disconnect/reconnect window; any pending callback
+        # would be cancelled on disconnect anyway, so there is nothing to schedule
+        if self._conn is None:
+            return
+        self._conn.call_later(delay, callback, key)
 
     def with_update_period(self, period: int):
         self._update_period = period
@@ -107,51 +286,112 @@ class DeviceBase(abc.ABC):
             self._conn.with_disabled_reconnect(is_disabled)
         return self
 
+    def with_connection_options(self, options: Connection.Options):
+        """Set connection options."""
+        self._options = options
+        if self._conn is not None:
+            self._conn.with_options(options)
+        return self
+
+    def with_advanced_options(self, options: Mapping[str, Any]):
+        """Set values for the advanced options declared in `ADVANCED_OPTIONS`"""
+        self._advanced_options = dict(options)
+        return self
+
+    def advanced_option[T](self, option: "DeviceOption[T]") -> T:
+        """Return the configured value of `option`, or its default when unset"""
+        return self._advanced_options.get(option.key, option.default)
+
+    def with_packet_version(self, packet_version: int | None = None):
+        self._packet_version = (
+            packet_version if packet_version is not None else self._packet_version
+        )
+        return self
+
+    def with_enabled_packet_diagnostics(
+        self, enabled: bool = True, buffer_size: int = 100
+    ):
+        self._diagnostics.enabled(enabled)
+        self._diagnostics.with_buffer_size(buffer_size)
+        return self
+
+    def with_diagnostics_on_exception(self, enabled: bool = True):
+        """Enable automatic diagnostics save to disk on connection errors"""
+        self._diagnostics.with_save_on_exception(enabled)
+        return self
+
+    def with_name(self, name: str):
+        self._name = name
+        return self
+
     async def data_parse(self, packet: Packet) -> bool:
-        """Function to parse incoming data and trigger sensors update"""
+        """Parse incoming data and trigger sensors update"""
         return False
 
     async def packet_parse(self, data: bytes):
-        """Function to parse packet"""
-        return Packet.fromBytes(data)
+        """Parse packet"""
+        return Packet.from_bytes(data)
+
+    @property
+    def connection_log(self):
+        if (connection_log := getattr(self, "_connection_log", None)) is not None:
+            return connection_log
+
+        self._connection_log = ConnectionLog(self.address.replace(":", "_"))
+        return self._connection_log
 
     async def connect(
         self,
         user_id: str | None = None,
-        max_attempts: int = MAX_CONNECT_ATTEMPTS,
-        timeout: int = 20,
+        max_attempts: int | None = None,
     ):
         if self._conn is None:
             self._conn = (
                 Connection(
-                    self._ble_dev,
-                    self._sn,
-                    user_id,
-                    self.data_parse,
-                    self.packet_parse,
+                    ble_dev=self._ble_dev,
+                    dev_sn=self._sn,
+                    user_id=user_id,
+                    data_parse=self.data_parse,
+                    packet_parse=self.packet_parse,
                     packet_version=self.packet_version,
+                    encrypt_type=self.scan_record.encrypt_type,
+                    auth_header_dst=self.auth_header_dst,
+                    auth_token_lowercase=self.AUTH_TOKEN_LOWERCASE,
                 )
                 .with_logging_options(self._logger.options)
                 .with_disabled_reconnect(self._reconnect_disabled)
+                .with_options(self._options)
             )
+            self._connection_event.set()
+
             self._logger.info("Connecting to %s", self.device)
 
-            def _disconnect_callback(exc):
-                for callback in self._disconnect_listeners:
-                    callback(exc)
+            self._conn.on_disconnect(self._listeners.on_disconnect)
+            self._conn.on_packet_data_received(self._listeners.on_packet_received)
+            self._conn.on_packet_parsed(self._listeners.on_packet_parsed)
+            self._conn.on_state_change(self._listeners.on_connection_state_change)
+            self._conn.on_state_change(self._append_state_to_log)
+            self._conn.on_data_received(self._listeners.on_data_received)
+            self._conn.on_data_send(self._listeners.on_data_send)
+            self._conn.on_session_key_derived(self._listeners.on_session_key_derived)
 
-            self._conn.on_disconnect(listener=_disconnect_callback)
         elif self._conn._user_id != user_id:
             self._conn._user_id = user_id
 
-        await self._conn.connect(max_attempts=max_attempts, timeout=timeout)
+        await self._conn.connect(max_attempts=max_attempts)
+
+    def _append_state_to_log(self, state: ConnectionState) -> None:
+        reason = self._conn.state_reason if self._conn is not None else None
+        self.connection_log.append(state, reason)
 
     async def disconnect(self):
         if self._conn is None:
             self._logger.error("Device has no connection")
             return
 
-        await self._conn.disconnect()
+        await self._conn.disconnect(reason=caller_chain())
+        self._connection_event.clear()
+        self._conn = None
 
     async def wait_connected(self, timeout: int = 20):
         if self._conn is None:
@@ -167,13 +407,36 @@ class DeviceBase(abc.ABC):
         if self.is_connected:
             await self._conn.wait_disconnected()
 
-    async def wait_until_authenticated_or_error(self, raise_on_error: bool = False):
+    @overload
+    async def wait_until_authenticated_or_error(
+        self, raise_on_error: bool = False, return_exc: Literal[False] = False
+    ) -> ConnectionState: ...
+
+    @overload
+    async def wait_until_authenticated_or_error(
+        self,
+        raise_on_error: bool = False,
+        return_exc: Literal[True] = True,
+    ) -> tuple[ConnectionState, Exception | None]: ...
+
+    async def wait_until_authenticated_or_error(
+        self, raise_on_error: bool = False, return_exc: bool = False
+    ):
         if self._conn is None:
             return ConnectionState.NOT_CONNECTED
 
         return await self._conn.wait_until_authenticated_or_error(
-            raise_on_error=raise_on_error
+            raise_on_error=raise_on_error,
+            return_exc=return_exc,
         )
+
+    async def observe_connection(self):
+        while self._conn is None:
+            yield ConnectionState.NOT_CONNECTED
+            await self._connection_event.wait()
+
+        async for state in self._conn.observe_connection():
+            yield state
 
     def on_disconnect(self, listener: DisconnectListener):
         """
@@ -189,12 +452,27 @@ class DeviceBase(abc.ABC):
         -------
         Function to remove this listener
         """
-        self._disconnect_listeners.append(listener)
+        return self._listeners.on_disconnect.add(listener)
 
-        def _unlisten():
-            self._disconnect_listeners.remove(listener)
+    def on_packet_received(self, packet_received_listener: PacketReceivedListener):
+        return self._listeners.on_packet_received.add(packet_received_listener)
 
-        return _unlisten
+    def on_packet_parsed(self, packet_parsed_listener: PacketParsedListener):
+        return self._listeners.on_packet_parsed.add(packet_parsed_listener)
+
+    def on_data_received(self, listener: DataReceivedListener):
+        return self._listeners.on_data_received.add(listener)
+
+    def on_data_send(self, listener: DataSendListener):
+        return self._listeners.on_data_send.add(listener)
+
+    def on_session_key_derived(self, listener: SessionKeyDerivedListener):
+        return self._listeners.on_session_key_derived.add(listener)
+
+    def on_connection_state_change(
+        self, connection_state_listener: ConnectionStateListener
+    ):
+        return self._listeners.on_connection_state_change.add(connection_state_listener)
 
     def register_callback(
         self, callback: Callable[[], None], propname: str | None = None
@@ -216,8 +494,10 @@ class DeviceBase(abc.ABC):
         else:
             self._callbacks_map.get(propname, set()).discard(callback)
 
-    def update_callback(self, propname: str) -> None:
+    def update_callback(self, propname: str | Field[Any]) -> None:
         """Find the registered callbacks in the map and then calling the callbacks"""
+        if isinstance(propname, Field):
+            propname = propname.public_name
 
         self._props_to_update.add(propname)
 
@@ -227,8 +507,8 @@ class DeviceBase(abc.ABC):
                 if self._wait_until_throttle is None:
                     return
 
-                # let first few messages update as soon as they come, otherwise everything
-                # would display unknown until first period ends
+                # let first few messages update as soon as they come, otherwise
+                # everything would display unknown until first period ends
                 if self._wait_until_throttle == 0:
                     self._wait_until_throttle = now + 5
                 elif self._wait_until_throttle < now:
@@ -248,16 +528,89 @@ class DeviceBase(abc.ABC):
         """Register a callback called that receives value of updated property"""
         self._state_update_callbacks[propname].add(state_update_callback)
 
-    def remove_state_update_calback(
+    def remove_state_update_callback(
         self, callback: Callable[[Any], None], propname: str
     ):
         """Remove previously registered state update callback"""
         self._state_update_callbacks[propname].discard(callback)
 
-    def update_state(self, propname: str, value: Any):
+    def update_state(self, propname: str | Field[Any], value: Any):
         """Run callback for updated state"""
+        if isinstance(propname, Field):
+            propname = propname.public_name
+
         if propname not in self._state_update_callbacks:
             return
 
         for update in self._state_update_callbacks[propname]:
             update(value)
+
+    def notify_field[T](self, field: Field[T], value: T | None = None) -> None:
+        """Notify listeners that a field has been updated."""
+        name = field.public_name
+        if value is not None:
+            setattr(self, field.private_name, value)
+        else:
+            value = getattr(self, name)
+
+        self.update_callback(name)
+        self.update_state(name, value)
+
+    def _schedule_missing_field_defaults(self, state: ConnectionState) -> None:
+        if not state.authenticated:
+            return
+
+        self.call_later(
+            MISSING_DEFAULT_GRACE,
+            self._apply_missing_field_defaults,
+            key="missing_field_defaults",
+        )
+
+    def _apply_missing_field_defaults(self) -> None:
+        # a field declared with `default_when_missing` whose message never arrived is
+        # still `None` here - fall back to its declared off value so it isn't left
+        # unavailable; a real value afterwards still overrides it
+        if not UpdatableProps.is_props(self):
+            return
+        for prop_field in self.fields_with_missing_default():
+            if self.get_value(prop_field) is None:
+                self.notify_field(prop_field, prop_field.missing_default)
+
+
+@dataclass
+class _ScanRecordV2:
+    proto_version: int
+    serial_number: str
+    status: int
+    product_type: int
+
+    capability_flags: int
+
+    encrypt: bool = field(init=False)
+    support_verified: bool = field(init=False)
+    verified: bool = field(init=False)
+    encrypt_type: int = field(init=False)
+    support_5g: bool = field(init=False)
+
+    active_flag: bool = field(init=False)
+
+    def __post_init__(self):
+        self.encrypt = (self.capability_flags & 0b0000001) != 0
+        self.support_verified = (self.capability_flags & 0b0000010) != 0
+        self.verified = (self.capability_flags & 0b0000100) != 0
+        self.encrypt_type = (self.capability_flags & 0b0111000) >> 3
+        self.support_5g = ((self.capability_flags >> 6) & 0b1000000) != 0
+
+        self.active_flag = ((self.status >> 7) & 0x01) == 1
+
+    @classmethod
+    def from_manufacturer_data(cls, manufacturer_data: bytes):
+        return cls(
+            proto_version=manufacturer_data[0],
+            serial_number=manufacturer_data[1:17].decode(),
+            status=manufacturer_data[17] if len(manufacturer_data) > 17 else 0,
+            product_type=manufacturer_data[18] if len(manufacturer_data) > 18 else 0,
+            capability_flags=(
+                manufacturer_data[22] if len(manufacturer_data) > 19 else 0b0111000
+            ),
+        )
